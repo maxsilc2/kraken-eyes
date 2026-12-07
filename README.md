@@ -4,8 +4,6 @@ Two animated eyes on the 320x320 LCD of an NZXT Kraken Z pump. They blink, look 
 
 ![Straining under CPU load, then overheating as the liquid passes 46 °C (Blender render of a real Z53 build)](docs/showcase.webp)
 
-![Dancing to music, recorded from the simulator](docs/v7_dance.gif)
-
 ## Supported hardware
 
 - NZXT Kraken Z53, Z63 or Z73 (320x320 LCD, driven through liquidctl's `KrakenZ3` driver).
