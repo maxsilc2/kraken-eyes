@@ -2,7 +2,7 @@
 
 Two animated eyes on the 320x320 LCD of an NZXT Kraken Z pump. They blink, look around, follow your cursor, fall asleep when you are idle, squint under CPU load, turn red when the liquid gets hot, and dance to music.
 
-![Straining under CPU load, then overheating as the liquid passes 46 °C (Blender render of a real Z53 build)](docs/showcase.webp)
+![Every reaction, from waking up to falling asleep (Blender render of a real Z53 build; the LCD frames come from the app)](docs/showcase.webp)
 
 ## Supported hardware
 
