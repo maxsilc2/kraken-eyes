@@ -1,0 +1,13 @@
+liquidctl==1.16.0
+hidapi==0.15.0
+pillow>=10
+pyserial
+winrt-runtime==4.2.1
+winrt-Windows.Media==4!10.0.28000.2957
+winrt-Windows.Media.Control==4!10.0.28000.2957
+winrt-Windows.Foundation==4!10.0.28000.2957
+winrt-Windows.Foundation.Collections==4!10.0.28000.2957
+pycaw==20260927
+comtypes==1.5.0
+soundcard==0.4.6
+numpy==2.5.5
