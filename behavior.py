@@ -147,6 +147,52 @@ CORR_STEP, CORR_DELAY_S = 0.04, (0.6, 1.0)
 PSCALE_BREATH_RANGE, PSCALE_BREATH_EVERY_S, PSCALE_BREATH_TAU_S = (1.0, 1.06), (2.0, 3.0), 0.8
 PUPIL_BREATH_Y = 0.12
 
+# v9 life. Each feature is off when its gain is 0.
+# Pupil inertia: a spring follows the head rotation; the pupil is shifted by
+# (follower - head), so it lags on the move, overshoots a little and settles.
+PUPIL_LAG_W, PUPIL_LAG_Z = 10.0, 0.45     # follower spring (omega, zeta)
+PUPIL_LAG_KX, PUPIL_LAG_KY = 2.5, 4.5     # pupil units per rad of (follower - head)
+PUPIL_LAG_MAX = 0.7                       # clamp of the lag term, pupil units
+# Gaze blink: a large gaze jump may start a blink together with the head move.
+GAZE_BLINK_MIN = 0.6                      # jump length in gaze units
+GAZE_BLINK_P = 0.5                        # chance of a blink on such a jump
+GAZE_BLINK_GAP_S = 2.5                    # not this soon after the start of any blink
+# Lids follow the gaze: looking down lowers the upper lid a little.
+GAZE_LID_MAX = 0.12                       # lid added at full down gaze
+GAZE_LID_FROM, GAZE_LID_FULL = 0.15, 0.70 # down gaze (-gy): lid starts / is full
+GAZE_LID_DOWN_S, GAZE_LID_UP_S = 0.10, 0.18   # time constants: lid down / back up
+
+# v10 eyes first: the pupils look at the gaze goal at once and cover
+# what the head has not turned yet; the head follows later.
+EYE_KX, EYE_KY = 1.1, 1.4          # pupil units per gaze unit of (goal - head pose); 0: off
+EYE_MAX = 0.85                     # clamp of the eye term, pupil units
+EYE_TAU_S = 0.095                  # the eye term chases its goal: 55 % in the first frame
+EYE_LEAD_F = 2                     # frames the eyes move before the head starts; 0: off
+LEAD_RESET = 0.15                  # a goal that moved this far starts the head wait again
+HEAD_STEP_MIN = 0.45               # cursor: the head re-aims when the smoothed target is this far
+EYES_ONLY_P = 0.5                  # look-around: chance that a look starts with the eyes only
+EYES_SHORT_P = 0.65                # of those: a short glance, the head never follows
+EYES_SHORT_S, EYES_LONG_S = (0.6, 0.95), (2.0, 3.5)   # length of an eyes-only look, s
+HEAD_FOLLOW_F = 13                 # eyes-only look: the head follows after this many frames
+GLANCE_OUT_F, GLANCE_END_F = 9, 14 # tick "glance": the eyes are out until / it ends at (frames)
+GLANCE_LEAD_F = 10 ** 6            # tick "glance": the head never follows; 0: the head glances
+TYPING_HEAD = 0.5                  # typing: share of the down gaze the head takes; 1: all
+EYE_SAG_X, EYE_SAG_Y = 0.15, -0.30 # tired / lonely: the pupils sink aside and down
+EYE_SAG_RISE_S, EYE_SAG_FALL_S = 2.5, 0.6
+
+# v11 small life. Each feature has an "off" value.
+REFOCUS_MIN = 0.4                  # jump of the look goal (gaze units) that refocuses the pupils
+REFOCUS_KICK = 0.9                 # speed kick of the pupil-scale spring, about -6 %; off: 0
+JELLY_K = 0.2                      # pupil units per px of (hop offset - its follower); off: 0
+JELLY_MAX = 0.4                    # clamp of the jelly term, pupil units
+BLINK_SKEW_P = 0.35                # chance that one eye leads in a blink; off: 0
+BLINK_SKEW_S = 0.03                # the other eye is this late, s
+DREAM_EVERY_S = (40.0, 90.0)       # asleep: a twitch this often
+DREAM_YAW = 0.05                   # twitch size, rad; off: 0
+GAZE_ROLL_F = 6                    # frames of the head tilt of a gaze move; off: 4
+MICRO_2D = True                    # microsaccades in any direction; off: False
+MICRO_STEP_Y, MICRO_SKIP_P = 0.05, 0.2
+
 # v5 breathing: awake period 3 s, amp 1; asleep period 5 s, amp 1.3
 BREATH_AWAKE = (3.0, 1.0)
 BREATH_SLEEP = (5.0, 1.3)
@@ -372,10 +418,16 @@ class Brain:
         self.breath_p = Smooth(1.0, PSCALE_BREATH_TAU_S, PSCALE_BREATH_TAU_S)
         self.drift_y = Smooth(0.0, DRIFT_TAU_S, DRIFT_TAU_S)
         self.oh_w = Smooth(0.0, SHAPE_RISE, SHAPE_FALL)         # overheat weight 0..1
+        self.lid_gaze = Smooth(0.0, GAZE_LID_DOWN_S, GAZE_LID_UP_S)   # v9: lid from a down gaze
+        self.eye_sag = Smooth(0.0, EYE_SAG_RISE_S, EYE_SAG_FALL_S)   # v10: tired / lonely sag 0..1
 
         self.squash_x = Spring(1.0, SQUASH_W, SQUASH_Z)
         self.squash_y = Spring(1.0, SQUASH_W, SQUASH_Z)
         self.pscale = Spring(1.0, PSCALE_W, PSCALE_Z)
+        self.lag_yaw = Spring(0.0, PUPIL_LAG_W, PUPIL_LAG_Z)      # v9: follower of the head yaw
+        self.lag_pitch = Spring(0.0, PUPIL_LAG_W, PUPIL_LAG_Z)    # v9: follower of the head pitch
+        self.lag_hop = Spring(0.0, PUPIL_LAG_W, PUPIL_LAG_Z)      # v11: follower of the hop offset, px
+        self.jelly_v = 0.0             # v11: last jelly term (for checks and logs)
 
         fps = self.fps
         # head: gaze (yaw, pitch, off_x, off_y, roll) and the actions on top of it
@@ -392,6 +444,7 @@ class Brain:
         self.pupil_x = Saccade(0.0, fps)
         self.pupil_y = Saccade(0.0, fps)
         self.micro_x = Saccade(0.0, fps)
+        self.micro_y = Saccade(0.0, fps)       # v11
         self.corr_x = Saccade(0.0, fps)
         self.corr_y = Saccade(0.0, fps)
         # reactions: entry and exit as saccades
@@ -412,10 +465,11 @@ class Brain:
         self.welcome = Saccade(0.0, fps)
         self.content_w = Saccade(0.0, fps)     # tick "content": smile weight 0..1
         self.look_pup = Saccade(0.0, fps)      # v8: greet and wake, bigger pupils on the owner
-        self._tracks = (self.look_pup,
+        self.dream_yaw = Saccade(0.0, fps)     # v11: twitch asleep
+        self._tracks = (self.look_pup, self.dream_yaw,
 self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                         self.roll_act, self.yaw_act, self.pitch_mood, self.jump,
-                        self.pupil_x, self.pupil_y, self.micro_x, self.corr_x, self.corr_y,
+                        self.pupil_x, self.pupil_y, self.micro_x, self.micro_y, self.corr_x, self.corr_y,
                         self.joy, self.mad_w, self.surp_w, self.wink_w,
                         self.sigh_sq, self.sigh_pitch, self.sigh_lid,
                         self.startle_w, self.sleep_w, self.shake_off, self.stretch,
@@ -436,6 +490,8 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.shake_script = Script()
         self.break_script = Script()
         self.content_script = Script()  # tick "content": entry, hold, exit of the smile
+        self.dream_script = Script()    # v11: twitch asleep
+        self.next_dream = None          # v11: asleep, countdown to the next twitch
         self.next_tick = random.uniform(TICK_MIN_S, TICK_MAX_S)
         self.owner = self._owner_goal()
         self.owner_left = 0.0           # s of "look at the owner" left (greet, wake)
@@ -462,6 +518,17 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
 
         self.gaze_aim = None
         self.gaze_smooth = None
+        self.head_aim = None           # v10: where the head was sent (gaze_aim: the look goal)
+        self.wander_eyes = False       # v10: the current look-around starts with the eyes only
+        self._lead_f = 0               # v10: frames the eyes lead the head, set by _gaze
+        self._head_share = 1.0         # v10: share of the goal the head takes, set by _gaze
+        self._lead_t = None            # v10: s since the head wants to move, None: no wish
+        self._lead_key = None          # v10: the goal that started the wait
+        self._lead_driven = False      # v10: the wait belongs to the cursor mode
+        self.eye_x = 0.0               # v10: eye term, pupil units
+        self.eye_y = 0.0
+        self._sag_side = 1.0           # v10: side of the tired sag, flips every time it starts
+        self._sag_on = False
         self._force_aim = False
         self._pupil_pending = None
         self._pupil_goal = (0.0, 0.0)
@@ -481,6 +548,9 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.drift_target = 0.0
         self.breath_target = 1.0
 
+        self._last_blink_t = -1e9   # v9: self.t at the start of the last blink of any kind
+        self._gaze_blink_now = False   # v9: a gaze blink started in this update
+        self._blink_skew = 0        # v11: 0 together; -1 the left eye leads, +1 the right eye leads
         self.blink_t = None
         self.blink_double = False
         self.blink_eye = None       # None: both eyes; 0 or 1: wink on that eye
@@ -556,8 +626,12 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.blink_dur = self._durations(scale, hold, opn)
         self.blink_scale = scale
         self.blink_t = 0.0
+        self._last_blink_t = self.t
         self.blink_double = double
         self.blink_eye = eye
+        self._blink_skew = 0
+        if eye is None and BLINK_SKEW_P > 0.0 and random.random() < BLINK_SKEW_P:
+            self._blink_skew = random.choice((-1, 1))
         logging.debug("blink %s x%.1f%s", kind, scale, " double" if double else "")
 
     def _pick_blink(self, mood):
@@ -582,6 +656,24 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.start_blink("normal", WINK_SCALE, eye, hold_f=WINK_HOLD_F)
         logging.info("reaction: wink %s", "LR"[eye])
 
+    def _gaze_blink_ok(self):
+        """v9: True when a blink may ride on a large gaze jump."""
+        if self.mood in ("SLEEP", "DANCE", "WATCH") or self.oh_on:
+            return False
+        if (self.blink_t is not None or self.dizzy_t is not None or self.mad_t is not None
+                or self.yawn_t is not None or self.surprise_t is not None
+                or self.joy_timer is not None or self.wake_t is not None
+                or self.welcome_t is not None):
+            return False
+        if (self.startle_script.running or self.break_script.running
+                or self.content_script.running):
+            return False
+        if self.act.running and self.action_kind in ("greet", "wake"):
+            return False
+        if self._smile_out > BLINK_NO_SMILE:
+            return False
+        return self.t - self._last_blink_t >= GAZE_BLINK_GAP_S
+
     def _blink_value(self, dt):
         """0 = open, 1 = shut."""
         if self.blink_t is None:
@@ -605,6 +697,19 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             return 0.0
         self.blink_t = None
         self.blink_eye = None
+        return 0.0
+
+    def _blink_at(self, t):
+        """v11: blink value at time t of the running blink (no state change)."""
+        close, hold, opn, gap = self.blink_dur
+        if t < 0.0:
+            return 0.0
+        if t < close:
+            return (t / close) ** 2
+        if t < close + hold:
+            return 1.0
+        if t < close + hold + opn:
+            return (1.0 - (t - close - hold) / opn) ** 2
         return 0.0
 
     def _start_joy(self, source, hold):
@@ -700,6 +805,16 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         yield self._frames_s(CONTENT_IN_F) + CONTENT_S
         self.content_w.aim(0.0, CONTENT_OUT_F)
         yield self._frames_s(CONTENT_OUT_F)
+
+    def _gen_dream(self, s):
+        """v11: a twitch asleep - a small quick turn, a smaller one back, then rest."""
+        tr = self._frames_s(SACCADE_F)
+        self.dream_yaw.aim(s * DREAM_YAW, SACCADE_F)
+        yield tr + 0.15
+        self.dream_yaw.aim(-0.6 * s * DREAM_YAW, SACCADE_F)
+        yield tr + 0.10
+        self.dream_yaw.aim(0.0, ACTION_F)
+        yield self._frames_s(ACTION_F)
 
     def _gen_jumps(self, n):
         tr = self._frames_s(JUMP_F)
@@ -983,8 +1098,12 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             logging.info("reaction: dizzy")
 
     def _gaze(self, dt, cursor, mood, typing_now):
-        """Gaze goal (gx, gy) and whether it follows the cursor (driven)."""
+        """Gaze goal (gx, gy) and whether it follows the cursor (driven).
+        v10: also sets self._lead_f (frames the eyes lead the head) and self._head_share."""
         cfg = self.cfg
+        calm = mood in ("DANCE", "WATCH")              # v10: no eyes-first model here
+        self._lead_f = 0 if calm else EYE_LEAD_F
+        self._head_share = 1.0
         if mood == "WATCH":
             self.glance_t = None
             return WATCH_GAZE[0], clamp(WATCH_GAZE[1] + cfg["gaze_up"], -1.0, 1.0), False
@@ -997,6 +1116,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             driven = True
         elif typing_now or typing_hold:
             gx, gy = TYPING_GOAL                         # typing overrides the cursor (check 3)
+            self._head_share = TYPING_HEAD               # v10: the eyes take the rest
         elif self._owner_look():
             gx, gy = self.owner                          # v6: owner on greet, wake, startle, break
         elif cursor_active:
@@ -1014,24 +1134,49 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                     self.wander = self.owner          # look at the owner (40 % of the time)
                 else:
                     self.wander = (random.uniform(-0.8, 0.8), random.uniform(-0.35, 0.25))
+                # v10: a look may start with the eyes only (half as often when sleepy)
+                p = EYES_ONLY_P * (0.5 if k > 1.0 else 1.0)
+                self.wander_eyes = (not calm) and p > 0.0 and random.random() < p
+                if self.wander_eyes:
+                    if random.random() < EYES_SHORT_P:
+                        self.next_wander = random.uniform(*EYES_SHORT_S)   # the head never follows
+                    else:
+                        self.next_wander = random.uniform(*EYES_LONG_S)    # the head follows later
             if self.seek_left > 0.0:
                 gx, gy = self.owner[0], self.owner[1] + SAD_SEEK_DY   # LONELY: "ищет тебя"
             else:
                 gx = self.wander[0]
                 gy = self.wander[1] + SAD_GY * self.sad.value   # LONELY: looks down on average
+                if self.wander_eyes and not calm:
+                    self._lead_f = HEAD_FOLLOW_F
         if (self.glance_t is not None and not (typing_now or typing_hold or self.mad_t is not None)
                 and not self._owner_look()):
             self.glance_t += dt
-            if self.glance_t < 6.0 / self.fps:
-                gx = self.glance_side * 0.8              # out: 6 frames
+            if self.glance_t < GLANCE_OUT_F / self.fps:
+                gx = self.glance_side * 0.8              # out, v10: with the eyes only
                 driven = False
-            elif self.glance_t >= 12.0 / self.fps:
-                self.glance_t = None                     # back: 6 frames
+                self._lead_f = GLANCE_LEAD_F
+                self._head_share = 1.0
+            elif self.glance_t >= GLANCE_END_F / self.fps:
+                self.glance_t = None                     # back
         return gx, clamp(gy + cfg["gaze_up"], -1.0, 1.0), driven
 
     def _aim_gaze(self, g):
         gx, gy = g
-        self.gaze_aim = (gx, gy)
+        prev = self.head_aim
+        if prev is not None and GAZE_BLINK_P > 0.0:
+            jump = math.hypot(gx - prev[0], gy - prev[1])
+            if (jump >= GAZE_BLINK_MIN and self._gaze_blink_ok()
+                    and random.random() < GAZE_BLINK_P):
+                if self.mood in ("TIRED", "DROWSY", "LONELY"):
+                    kind, scale = self._pick_blink(self.mood)
+                else:
+                    kind, scale = "fast", 1.0
+                self.start_blink(kind, scale)
+                self.next_blink = self._next_blink_gap(self.mood)
+                self._gaze_blink_now = True
+                logging.debug("blink on gaze jump %.2f", jump)
+        self.head_aim = (gx, gy)
         dy = gx * 0.5 - self.yaw.value
         if abs(dy) > SWELL_DELTA:
             side = 1.0 if dy > 0 else -1.0
@@ -1040,13 +1185,34 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.pitch.aim(gy * 0.4)
         self.off_x.aim(gx * 14.0)
         self.off_y.aim(-gy * 14.0)
-        self.roll_g.aim(-gx * 0.08)
+        self.roll_g.aim(-gx * 0.08, GAZE_ROLL_F)        # v11: the tilt trails the turn
         self._pupil_pending = (gx, gy)               # pupils start one frame later
         if self.corr_x.goal != 0.0:
             self.corr_x.aim(0.0)
         if self.corr_y.goal != 0.0:
             self.corr_y.aim(0.0)
         self._settle_left = None
+
+    def _lead_done(self, dt, want, frames, key):
+        """v10 eyes first: True on the frame the head may start. The head waits `frames`
+        frames after the wish to move appears. A goal that moved by more than LEAD_RESET
+        starts the wait again; key None (cursor): no restart."""
+        if not want:
+            self._lead_t = None
+            return False
+        if self._lead_t is None:
+            self._lead_t = 0.0
+            self._lead_key = key
+        elif key is not None and self._lead_key is not None and (
+                abs(key[0] - self._lead_key[0]) > LEAD_RESET
+                or abs(key[1] - self._lead_key[1]) > LEAD_RESET):
+            self._lead_t = 0.0
+            self._lead_key = key
+        done = self._lead_t * self.fps >= frames - 1e-6
+        self._lead_t += dt
+        if done:
+            self._lead_t = None
+        return done
 
     def _drive_gaze(self, dt, gx, gy, driven, sleeping):
         pend = self._pupil_pending
@@ -1056,6 +1222,20 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             self.pupil_x.aim(self._pupil_goal[0])
             self.pupil_y.aim(self._pupil_goal[1])
 
+        # v10: gaze_aim is the look goal of this frame; head_aim is where the head was sent.
+        prev_goal = self.gaze_aim
+        self.gaze_aim = (gx, gy)
+        # v11 refocus: a far jump of the look goal makes the pupils shrink for a moment.
+        if (prev_goal is not None and REFOCUS_KICK > 0.0 and not sleeping
+                and self.dizzy_t is None and self.mood not in ("DANCE", "WATCH")
+                and math.hypot(gx - prev_goal[0], gy - prev_goal[1]) >= REFOCUS_MIN):
+            self.pscale.v -= REFOCUS_KICK
+        share = 1.0 if sleeping else self._head_share
+        hx, hy = gx * share, gy * share
+        lead_f = 0 if sleeping else self._lead_f
+        if driven != self._lead_driven:               # a wait never carries over a mode switch
+            self._lead_driven = driven
+            self._lead_t = None
         if driven:
             if self.gaze_smooth is None:
                 self.gaze_smooth = (gx, gy)
@@ -1063,21 +1243,28 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                 k = 1.0 - math.exp(-dt / CURSOR_TAU_S)
                 s0, s1 = self.gaze_smooth
                 self.gaze_smooth = (s0 + (gx - s0) * k, s1 + (gy - s1) * k)
-            aim = self.gaze_aim
+            aim = self.head_aim
             if aim is None:
-                self._aim_gaze((gx, gy))
+                self._aim_gaze((hx, hy))
             else:
                 # The smoothed target gates the move; the move goes to the raw target and only
                 # if that target differs from the current goal (the smoothing lags behind it).
                 dev = max(abs(self.gaze_smooth[0] - aim[0]), abs(self.gaze_smooth[1] - aim[1]))
-                new_goal = abs(gx - aim[0]) > 1e-9 or abs(gy - aim[1]) > 1e-9
-                if self._force_aim or (dev > SACCADE_MIN and new_goal):
-                    self._aim_gaze((gx, gy))
+                new_goal = abs(hx - aim[0]) > 1e-9 or abs(hy - aim[1]) > 1e-9
+                if self._force_aim:
+                    self._lead_t = None
+                    self._aim_gaze((hx, hy))
+                elif self._lead_done(dt, dev > HEAD_STEP_MIN and new_goal, lead_f, None):
+                    self._aim_gaze((hx, hy))
         else:
             self.gaze_smooth = None
-            aim = self.gaze_aim
-            if aim is None or abs(gx - aim[0]) > 1e-9 or abs(gy - aim[1]) > 1e-9:
-                self._aim_gaze((gx, gy))
+            aim = self.head_aim
+            if aim is None:
+                self._aim_gaze((hx, hy))
+            else:
+                want = abs(hx - aim[0]) > 1e-9 or abs(hy - aim[1]) > 1e-9
+                if self._lead_done(dt, want, lead_f, (hx, hy)):
+                    self._aim_gaze((hx, hy))
         self._force_aim = False
 
         # pupil correction: 0.6-1.0 s after the head stops, the pupil moves 0.04 further
@@ -1097,19 +1284,36 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                 if py != 0.0:
                     self.corr_y.aim(self.corr_y.goal + math.copysign(CORR_STEP, py))
 
+        # v10 eye term: the pupils look at the goal and cover what the head has not turned yet.
+        if sleeping or self.mood in ("DANCE", "WATCH"):
+            ex_t = ey_t = 0.0
+        else:
+            ex_t = clamp(EYE_KX * (gx - self.yaw.value / 0.5), -EYE_MAX, EYE_MAX)
+            ey_t = clamp(EYE_KY * (gy - self.pitch.value / 0.4), -EYE_MAX, EYE_MAX)
+        k = 1.0 - math.exp(-dt / EYE_TAU_S)
+        self.eye_x += (ex_t - self.eye_x) * k
+        self.eye_y += (ey_t - self.eye_y) * k
+
     def _update_micro(self, dt, sleeping):
         if sleeping:
             if self.micro_x.goal != 0.0:
                 self.micro_x.aim(0.0)
+            if self.micro_y.goal != 0.0:
+                self.micro_y.aim(0.0)
             self.drift_target = 0.0
             self.breath_target = 1.0
             return
         self.next_micro -= dt
         if self.next_micro <= 0.0:
             self.next_micro = random.uniform(*MICRO_EVERY_S)
-            self.micro_x.aim(self.micro_x.goal + self.micro_sign * MICRO_STEP)
-            logging.debug("micro x %+.2f", self.micro_x.goal)
-            self.micro_sign = -self.micro_sign
+            if MICRO_2D:
+                if random.random() >= MICRO_SKIP_P:   # v11: any direction, sometimes a pause
+                    self.micro_x.aim(random.uniform(-MICRO_STEP, MICRO_STEP))
+                    self.micro_y.aim(random.uniform(-MICRO_STEP_Y, MICRO_STEP_Y))
+            else:
+                self.micro_x.aim(self.micro_x.goal + self.micro_sign * MICRO_STEP)
+                logging.debug("micro x %+.2f", self.micro_x.goal)
+                self.micro_sign = -self.micro_sign
         self.next_drift -= dt
         if self.next_drift <= 0.0:
             self.next_drift = random.uniform(*DRIFT_EVERY_S)
@@ -1371,6 +1575,21 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.shake_script.step(dt)
         self.break_script.step(dt)
         self.content_script.step(dt)
+        # v11 dream twitch: asleep only, every DREAM_EVERY_S.
+        if sleeping and DREAM_YAW > 0.0:
+            if self.next_dream is None:
+                self.next_dream = random.uniform(*DREAM_EVERY_S)
+            self.next_dream -= dt
+            if self.next_dream <= 0.0:
+                self.next_dream = random.uniform(*DREAM_EVERY_S)
+                if not self.startle_script.running and not self.dream_script.running:
+                    logging.debug("reaction: dream twitch")
+                    self.dream_script.start(self._gen_dream(random.choice((-1.0, 1.0))))
+        elif self.next_dream is not None:
+            self.next_dream = None
+            self.dream_script.stop()
+            self.dream_yaw.aim(0.0, SACCADE_F)
+        self.dream_script.step(dt)
 
         # Surprise: sudden rise of load (sharpness), then a 20 s cooldown.
         self.surprise_cool = max(0.0, self.surprise_cool - dt)
@@ -1484,6 +1703,9 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         else:
             gx, gy, driven = self._gaze(dt, cursor, mood, typing_now)
         self._drive_gaze(dt, gx, gy, driven, sleeping)
+        if self._gaze_blink_now:           # v9: the gaze blink starts on the frame the head starts
+            self._gaze_blink_now = False
+            blink = self._blink_value(dt)
 
         # Lids, crescent, slant, mood pitch.
         lid_t, crescent_t, slant_t, pitch_t = self._channels(mood)
@@ -1498,7 +1720,13 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.lid.fall = fall
         self.crescent.fall = fall
         lid_base = self.lid.update(clamp(lid_t), dt)
-        lid = clamp(max(lid_base, MAD_LID * self.mad_w.value) + self.sigh_lid.value)
+        # v9 lids follow the gaze: the aimed gaze goal looks down -> the upper lid comes down.
+        lid_gaze_t = 0.0
+        if (self.gaze_aim is not None and self.dizzy_t is None
+                and mood not in ("SLEEP", "DANCE", "WATCH")):
+            lid_gaze_t = GAZE_LID_MAX * smoothstep(-self.gaze_aim[1], GAZE_LID_FROM, GAZE_LID_FULL)
+        lid_gaze = self.lid_gaze.update(lid_gaze_t, dt)
+        lid = clamp(max(lid_base, MAD_LID * self.mad_w.value) + self.sigh_lid.value + lid_gaze)
         crescent = self.crescent.update(crescent_t, dt)       # v6 startle factors: after the tracks
         slant_smooth = self.slant.update(slant_t, dt)
         slant = slant_smooth + MAD_SLANT * self.mad_w.value
@@ -1609,22 +1837,52 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                 + self.break_roll.value)
         pitch = (self.pitch.value + self.pitch_mood.value + surp * 0.10 + mad_w * MAD_PITCH
                  + sad * SAD_PITCH + self.sigh_pitch.value + k * STARTLE_PITCH)
-        yaw = self.yaw.value + self.yaw_act.value + self.shake_off.value
+        yaw = self.yaw.value + self.yaw_act.value + self.shake_off.value + self.dream_yaw.value
         off = (self.off_x.value + shake_x,
                self.off_y.value + breath_y + shake_y + dance_nod_px + JUMP_Y_PX * jump
                - STARTLE_OFF_Y_PX * k)
         squash = (self.squash_x.x + sq_add[0] + JUMP_SQ[0] * jump + 0.08 * surp + sq_dx,
                   self.squash_y.x + sq_add[1] + dance_nod_sq + JUMP_SQ[1] * jump
                   + 0.08 * surp + self.sigh_sq.value + sq_dy)
+        # v9 pupil inertia: the followers chase the head rotation of this frame.
+        self.lag_yaw.target = yaw
+        self.lag_pitch.target = pitch
+        self.lag_yaw.step(dt)
+        self.lag_pitch.step(dt)
+        if sleeping:                       # asleep: no inertia, the followers sit on the head
+            self.lag_yaw.x, self.lag_yaw.v = yaw, 0.0
+            self.lag_pitch.x, self.lag_pitch.v = pitch, 0.0
+        lag_x = clamp(PUPIL_LAG_KX * (self.lag_yaw.x - yaw), -PUPIL_LAG_MAX, PUPIL_LAG_MAX)
+        lag_y = clamp(PUPIL_LAG_KY * (self.lag_pitch.x - pitch), -PUPIL_LAG_MAX, PUPIL_LAG_MAX)
+        # v11 jelly: the pupils lag the vertical hops of the head (jump, dance nod, startle).
+        hop = dance_nod_px + JUMP_Y_PX * jump - STARTLE_OFF_Y_PX * k
+        self.lag_hop.target = hop
+        self.lag_hop.step(dt)
+        if sleeping:
+            self.lag_hop.x, self.lag_hop.v = hop, 0.0
+        jelly = clamp(JELLY_K * (hop - self.lag_hop.x), -JELLY_MAX, JELLY_MAX)
+        self.jelly_v = jelly
+        # v10 tired / lonely sag: the pupils sink down and a little aside.
+        sag_t = 1.0 if mood in ("TIRED", "DROWSY") else (sad if lonely else 0.0)
+        if (sag_t > 0.0) != self._sag_on:
+            self._sag_on = sag_t > 0.0
+            if self._sag_on:
+                self._sag_side = -self._sag_side
+        sag = self.eye_sag.update(sag_t, dt)
         pupil_pair = dizzy_pupil
         if pupil_pair is None:
-            pupil_pair = (self.pupil_x.value + self.micro_x.value + self.corr_x.value,
-                          self.pupil_y.value + self.drift_y.value + self.corr_y.value + breath_pupil)
+            pupil_pair = (self.pupil_x.value + self.micro_x.value + self.corr_x.value + lag_x
+                          + self.eye_x + EYE_SAG_X * sag * self._sag_side,
+                          self.pupil_y.value + self.micro_y.value + self.drift_y.value + self.corr_y.value
+                          + breath_pupil + lag_y + self.eye_y + EYE_SAG_Y * sag + jelly)
 
         # Per-eye outputs: a wink gives a pair (the winking eye's blink, the other eye's lid).
         lid_extra = self.wink_w.value * WINK_LID_ADD * lid_cut
         if self.blink_eye is None:
             blinks = (blink, blink)
+            if self._blink_skew != 0 and self.blink_t is not None:
+                late = self._blink_at(self.blink_t - BLINK_SKEW_S)   # v11: one eye leads
+                blinks = (blink, late) if self._blink_skew < 0 else (late, blink)
             lids = (lid, lid)
         else:
             b = [0.0, 0.0]
