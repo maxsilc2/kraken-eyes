@@ -14,7 +14,7 @@ Two animated eyes on the 320x320 LCD of an NZXT Kraken Z pump. They blink, look 
 ## What it does
 
 - **Blinks** at random intervals, sometimes twice, and sometimes winks.
-- **Looks around** when idle, and **follows the cursor** while it moves.
+- **Looks around** when idle, and **follows the cursor** while it moves. The pupils move first and the head follows; a short glance is done with the eyes alone.
 - **Sleeps** after a period without keyboard or mouse input (by default this follows the Windows display timeout). The eyes close into arcs, the screen dims, and it wakes on input.
 - **Gets drowsy** shortly before sleep, and occasionally gets tired or yawns.
 - **Squints under load** when CPU usage stays high (GPU load is ignored).
