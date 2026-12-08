@@ -63,6 +63,8 @@ The simulator renders the same eyes without touching the LCD or any sensors.
 - `--simulate` renders frames without sending them to the LCD. `--duration N` stops after N seconds.
 - `--scenario` runs a scripted 80-second run of activity, liquid temperature, cursor, input and music, with no real sensors. It implies `--simulate`.
 - `--record PATH.gif` (with `--simulate` or `--scenario`) saves every frame to an animated GIF.
+- `--showcase` is like `--scenario`, but runs a scripted 51-second showcase: load, overheat, sleep, wake, shake, dance.
+- `--record-frames DIR` (with `--simulate`) saves every frame as `DIR/frame_00001.png` and so on, without real-time pauses.
 
 ## Configuration
 
@@ -71,7 +73,7 @@ The simulator renders the same eyes without touching the LCD or any sensors.
 | Key | Value in `config.json` | Meaning |
 | --- | --- | --- |
 | `fps` | 13 | Frames per second while awake. |
-| `sleep_fps` | 8 | Frames per second while asleep. |
+| `sleep_fps` | 5 | Frames per second while asleep. |
 | `brightness` | 100 | LCD brightness, 0-100, while awake. |
 | `brightness_sleep` | 30 | LCD brightness while asleep. |
 | `orientation` | 90 | Screen rotation in degrees, applied at startup. `null` keeps the device setting. |

@@ -1,6 +1,6 @@
 ﻿{
   "fps": 13,
-  "sleep_fps": 8,
+  "sleep_fps": 5,
   "brightness": 100,
   "brightness_sleep": 30,
   "orientation": 90,

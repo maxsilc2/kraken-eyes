@@ -437,7 +437,7 @@ class EyeRenderer:
             ImageDraw.Draw(pmask).polygon([(x - x0, y - y0) for x, y in pup], fill=255)
             canvas.paste(pupil_draw, box, ImageChops.multiply(pmask, vmask))
 
-        return canvas.resize((out, out), Image.LANCZOS)
+        return canvas.resize((out, out), Image.BOX)
 
 
 def _cell(img, label):

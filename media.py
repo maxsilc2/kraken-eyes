@@ -34,6 +34,13 @@ from collections import deque
 
 import numpy as np
 
+try:
+    # comtypes при импорте сам вызывает CoInitializeEx(STA) и падает, если поток уже MTA
+    # (поток захвата ставит MTA для WASAPI). Импортируем заранее, до запуска потоков.
+    import comtypes  # noqa: F401
+except Exception:
+    pass
+
 log = logging.getLogger("media")
 
 # --- конвейер ---
@@ -49,6 +56,7 @@ WIN_S = 8.0                 # окно признаков, с
 TEMPO_WIN_S = 12.0          # окно темпа, с (признаки по-прежнему за WIN_S)
 ANALYSIS_HZ = 2.0           # пересчёт признаков
 PHASE_HZ = 30.0             # обновление фазы для танца
+PHASE_IDLE_S = 0.5          # без музыки фаза обновляется реже (раз в столько секунд)
 DEFAULT_BPM = 100.0         # фаза без найденного ритма
 
 # --- пороги (подобраны эмпирически) ---
@@ -79,6 +87,10 @@ PAUSE_REF = 0.01            # доля кадров окна в паузах, п
 PAUSE_MIN_S, PAUSE_MAX_S = 0.1, 0.5
 IDLE_S = 2.0                 # без звука столько секунд - переходим в режим проб
 PROBE_GAP_S = 0.3           # в режиме проб: одно чтение раз в столько секунд
+METER_GAP_S = 0.2           # в тишине: опрос пика конечной точки (без открытия потока) раз в столько секунд
+# порог пика конечной точки = пик синуса с RMS на границе SILENT_DB (~0.00447, т.е. -53 дБFS пика);
+# не ниже RMS-порога _frame (10^(SILENT_DB/20) ~0.00316), иначе фоновый шум будет открывать поток
+METER_THRESH = math.sqrt(2.0) * 10.0 ** (SILENT_DB / 20.0)
 
 # --- испуг от резкого звука (v6): громкость L = 20 log10(RMS) кадра, дБFS ---
 STARTLE_JUMP_DB = 18.0      # L выше фона на столько и выше, чем 100 мс назад (то же число)
@@ -543,6 +555,73 @@ def _fmt(v, nd):
     return "-" if v is None else f"{v:.{nd}f}"
 
 
+_MM_TYPES = None
+
+
+def _meter_types():
+    """COM-интерфейсы Core Audio для пика (comtypes), определяются один раз при первом запросе."""
+    global _MM_TYPES
+    if _MM_TYPES is not None:
+        return _MM_TYPES
+    from ctypes import POINTER, c_float, c_int, c_ulong, c_void_p
+    from comtypes import COMMETHOD, GUID, HRESULT, IUnknown
+
+    class IMMDevice(IUnknown):
+        _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+        _methods_ = [
+            COMMETHOD([], HRESULT, "Activate",                       # слот 3
+                      (["in"], POINTER(GUID), "iid"),
+                      (["in"], c_ulong, "dwClsCtx"),
+                      (["in"], c_void_p, "pActivationParams"),
+                      (["out", "retval"], POINTER(POINTER(IUnknown)), "ppInterface")),
+        ]
+
+    class IMMDeviceEnumerator(IUnknown):
+        _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+        _methods_ = [
+            COMMETHOD([], HRESULT, "EnumAudioEndpoints",             # слот 3, не вызывается
+                      (["in"], c_int, "dataFlow"),
+                      (["in"], c_ulong, "dwStateMask"),
+                      (["out"], POINTER(c_void_p), "ppDevices")),
+            COMMETHOD([], HRESULT, "GetDefaultAudioEndpoint",        # слот 4
+                      (["in"], c_int, "dataFlow"),
+                      (["in"], c_int, "role"),
+                      (["out", "retval"], POINTER(POINTER(IMMDevice)), "ppEndpoint")),
+        ]
+
+    class IAudioMeterInformation(IUnknown):
+        _iid_ = GUID("{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+        _methods_ = [
+            COMMETHOD([], HRESULT, "GetPeakValue",                   # слот 3
+                      (["out", "retval"], POINTER(c_float), "pfPeak")),
+        ]
+
+    _MM_TYPES = (IMMDeviceEnumerator, IAudioMeterInformation)
+    return _MM_TYPES
+
+
+class _EndpointMeter:
+    """Пик конечной точки вывода по умолчанию (eRender, eConsole) через IAudioMeterInformation.
+
+    Поток захвата не открывает: читается только текущий пик устройства вывода.
+    """
+    CLSID_MMDeviceEnumerator = "{BCDE0395-E52F-467C-8E3D-C4579291692E}"
+    CLSCTX_ALL = 0x17
+
+    def __init__(self):
+        from comtypes import CoCreateInstance, GUID
+        IMMDeviceEnumerator, IAudioMeterInformation = _meter_types()
+        self._enum = CoCreateInstance(GUID(self.CLSID_MMDeviceEnumerator),
+                                      interface=IMMDeviceEnumerator, clsctx=self.CLSCTX_ALL)
+        dev = self._enum.GetDefaultAudioEndpoint(0, 0)          # eRender, eConsole
+        iface = dev.Activate(IAudioMeterInformation._iid_, self.CLSCTX_ALL, None)
+        self._dev = dev
+        self._meter = iface.QueryInterface(IAudioMeterInformation)
+
+    def peak(self) -> float:
+        return float(self._meter.GetPeakValue())
+
+
 class MusicSensor:
     STALL_S = 0.25      # дольше такой паузы в захвате считаем тишиной (WASAPI молчит)
     MAX_PAD_S = 10.0
@@ -709,6 +788,11 @@ class MusicSensor:
     def _capture(self, sc):
         name = str(sc.default_speaker().name)
         mic = sc.get_microphone(id=name, include_loopback=True)
+        try:
+            meter = _EndpointMeter()
+        except Exception as e:
+            self._warn_once("meter", e)
+            meter = None
         t_check = time.monotonic()
         while not self._stop.is_set():
             if time.monotonic() - self._last_loud <= IDLE_S:
@@ -723,11 +807,29 @@ class MusicSensor:
                             if str(sc.default_speaker().name) != name:
                                 return
             else:
-                # тишина: поток закрыт, раз в PROBE_GAP_S одна проба.
-                # WASAPI loopback в тишине крутит CPU, если читать его непрерывно.
-                time.sleep(PROBE_GAP_S)
-                with mic.recorder(samplerate=SR, channels=2, blocksize=HOP) as rec:
-                    now = self._read_block(rec)
+                # тишина: поток закрыт. Пик конечной точки раз в METER_GAP_S, поток не открываем.
+                # Если пик выше METER_THRESH - звук появился, поток откроется на следующем витке.
+                # Без измерителя - прежняя проба раз в PROBE_GAP_S (WASAPI loopback в тишине
+                # крутит CPU, если читать его непрерывно).
+                now = time.monotonic()
+                if meter is not None:
+                    try:
+                        loud = meter.peak() > METER_THRESH
+                    except Exception as e:
+                        self._warn_once("meter", e)
+                        meter = None
+                        loud = False
+                    if loud:
+                        with self._lock:
+                            self._last_loud = now
+                        continue
+                    if meter is not None:
+                        time.sleep(METER_GAP_S)
+                        now = time.monotonic()
+                if meter is None:
+                    time.sleep(PROBE_GAP_S)
+                    with mic.recorder(samplerate=SR, channels=2, blocksize=HOP) as rec:
+                        now = self._read_block(rec)
                 if now - t_check >= 5.0:
                     t_check = now
                     if str(sc.default_speaker().name) != name:
@@ -808,6 +910,7 @@ class MusicSensor:
             last = now
             with self._lock:
                 bpm = self._bpm
+                music = self._music
                 due = []
                 while self._onsets and self._onsets[0] <= now:
                     due.append(self._onsets.popleft())
@@ -825,7 +928,10 @@ class MusicSensor:
                         phase = (phase - 0.15 * d) % 1.0
             with self._lock:
                 self._phase = phase
-            time.sleep(max(0.0, period - (time.monotonic() - now)))
+            if music:
+                time.sleep(max(0.0, period - (time.monotonic() - now)))
+            else:
+                time.sleep(PHASE_IDLE_S)              # без музыки фаза не нужна, фаза идёт по dt
 
 
 def _watch_line(sensor: MusicSensor) -> str:
@@ -836,9 +942,28 @@ def _watch_line(sensor: MusicSensor) -> str:
             f"app={s['app'] or '-'} title={s['title'] or '-'}")
 
 
+def _meter_check() -> int:
+    """--meter: пик конечной точки вывода 5 раз в секунду, 10 секунд."""
+    _com_init()
+    try:
+        m = _EndpointMeter()
+        peak = m.peak()
+    except Exception as e:
+        print(f"meter: ошибка {type(e).__name__}: {e}", flush=True)
+        return 1
+    print(f"meter: METER_THRESH={METER_THRESH:.5f}", flush=True)
+    for i in range(50):
+        pk = m.peak()
+        print(f"t={i * 0.2:4.1f} peak={pk:.5f} above={int(pk > METER_THRESH)}", flush=True)
+        time.sleep(0.2)
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="датчик «играет музыка» по звуку")
     p.add_argument("--watch", action="store_true", help="раз в секунду печатать состояние")
+    p.add_argument("--meter", action="store_true",
+                   help="проверка пика конечной точки: 10 с, 5 раз в секунду, затем выход")
     args = p.parse_args(argv)
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -846,6 +971,8 @@ def main(argv=None):
         pass
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(message)s")
+    if args.meter:
+        return _meter_check()
     if not args.watch:
         p.print_help()
         return 0
