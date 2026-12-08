@@ -73,6 +73,7 @@ RENDER_KEYS = ("yaw", "pitch", "roll", "off", "squash", "blink", "lid", "crescen
 
 STATUS_EVERY_S = 2.0
 SCENARIO_LEN_S = 80.0
+SHOWCASE_LEN_S = 51.0             # --showcase: scripted run for a video (scenario_showcase_at)
 FULLSCREEN_EVERY_S = 1.0
 SHELL_WINDOW_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd")   # desktop and shell: never fullscreen
 SCREEN_FALLBACK_S = 1800          # used when the screen timeout cannot be read or is "never"
@@ -294,6 +295,37 @@ def scenario_at(t):
     return 0.10, 38.0, still, t - 53.0, None, True                       # fullscreen
 
 
+def scenario_showcase_at(t):
+    """Simulated (activity, liquid_c, cursor, input_idle_s, music, fullscreen) for the showcase
+    video (--showcase), at scenario time t. Segments:
+    0-6 idle, looking around | 6-16 heavy load (STRAIN, eyes turn red) | 16-24 overheat breathing
+    24-26 cooling | 26-34 falls asleep (DROWSY, SLEEP) | 34-38 wakes on input |
+    38-41 shake (same cursor shake as scenario_at 50-53) | 41-51 dances to music, 120 bpm."""
+    def circle(s):
+        a = 2.0 * math.pi * s / 4.0
+        return (0.6 * math.cos(a), 0.6 * math.sin(a))
+
+    still = (0.8, 0.8)
+    if t < 6.0:
+        return 0.15, 36.0, circle(t), 0.0, None, False
+    if t < 16.0:
+        # 38 -> 45 C linearly by 13 s, then held (was 6-16 s: heat reached red only at ~19 s)
+        return 0.95, min(45.0, 38.0 + (t - 6.0)), circle(t), 0.0, None, False
+    if t < 24.0:
+        return 0.20, 47.0, circle(t), 0.0, None, False                        # overheat on
+    if t < 26.0:
+        return 0.10, 47.0 - 3.5 * (t - 24.0), circle(t), 0.0, None, False     # 47 -> 40 C
+    if t < 34.0:
+        return 0.02, 38.0, still, 5.0 * (t - 26.0), None, False               # idle 0 -> 40 s
+    if t < 38.0:
+        return 0.10, 38.0, still, 0.0, None, False                            # wakes on input
+    if t < 41.0:
+        return 0.10, 38.0, (0.6 * math.sin(2.0 * math.pi * 4.0 * t), 0.8), 0.0, None, False
+    music = {"music": True, "app": "scenario", "bpm": 120.0,
+             "beat_phase": (t * 2.0) % 1.0, "beat_conf": 0.8}
+    return 0.10, 38.0, still, 0.0, music, False
+
+
 def _fmt_liquid(v):
     return "-" if v is None else "%.1f" % v
 
@@ -307,12 +339,17 @@ def write_heartbeat():
 
 
 class App:
-    def __init__(self, cfg, simulate=False, record=None, scenario=False):
+    def __init__(self, cfg, simulate=False, record=None, scenario=False, record_frames_dir=None,
+                 showcase=False):
         self.cfg = cfg
         self.simulate = simulate
         self.record = record
         self.scenario = scenario
+        self.showcase = showcase
+        self.trace = []                 # --showcase with --record-frames: per-frame mood trace
         self.record_frames = []
+        self.record_frames_dir = record_frames_dir
+        self.recorded_count = 0
         self.renderer = EyeRenderer(theme=cfg.get("background", "black"),
                                     pupil_shape=cfg.get("eye_look", "circle"))
         self.brain = Brain(cfg)
@@ -461,7 +498,8 @@ class App:
 
     def _metrics_and_inputs(self, now):
         if self.scenario:
-            activity, liquid, cursor, idle, music, fullscreen = scenario_at(self.sim_t)
+            scene = scenario_showcase_at if self.showcase else scenario_at
+            activity, liquid, cursor, idle, music, fullscreen = scene(self.sim_t)
             metrics = {"cpu_load": activity, "gpu_load": None, "liquid_temp": liquid}
             return metrics, {"cursor": cursor, "input_idle_s": idle,
                              "sleep_after_s": 30, "drowsy_before_s": 10,
@@ -490,10 +528,13 @@ class App:
             now = time.perf_counter()
             dt = now - last
             last = now
+            if self.record_frames_dir:
+                dt = 1.0 / self.cfg["fps"]      # deterministic: one frame = 1/fps of scenario time
 
             if self.scenario:
                 self.sim_t += min(dt, 0.25)
-                if self.sim_t >= SCENARIO_LEN_S:
+                length = SHOWCASE_LEN_S if self.showcase else SCENARIO_LEN_S
+                if self.sim_t >= length:
                     self.running = False
                     break
             metrics, inputs = self._metrics_and_inputs(now)
@@ -516,6 +557,13 @@ class App:
             fps_now = self.cfg["sleep_fps"] if out["mood"] == "SLEEP" else self.cfg["fps"]
             if self.record:
                 self.record_frames.append((1000.0 / fps_now, frame))
+            if self.record_frames_dir:
+                self.recorded_count += 1
+                frame.save(os.path.join(self.record_frames_dir,
+                                        "frame_%05d.png" % self.recorded_count))
+                if self.showcase:
+                    self.trace.append((self.recorded_count, self.sim_t, out["mood"],
+                                       out["heat"], self.brain.activity))
 
             frames += 1
             if self.lcd and not self.simulate:
@@ -549,8 +597,22 @@ class App:
                 fps_at = now
 
             slack = 1.0 / max(1.0, fps_now) - (time.perf_counter() - now)
-            if slack > 0:
+            if slack > 0 and not self.record_frames_dir:
                 time.sleep(slack)
+
+        if self.record_frames_dir:
+            logging.info("recorded %d frames to %s", self.recorded_count, self.record_frames_dir)
+        if self.showcase and self.record_frames_dir and self.trace:
+            self._write_trace()
+
+    def _write_trace(self):
+        """Per-frame mood trace next to the frames folder (not inside it): DIR_trace.csv."""
+        path = os.path.normpath(self.record_frames_dir) + "_trace.csv"
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("frame,t,mood,heat,activity\n")
+            for no, t, mood, heat, act in self.trace:
+                fh.write("%d,%.4f,%s,%.4f,%.4f\n" % (no, t, mood, heat, act))
+        logging.info("mood trace written to %s", path)
 
     def save_recording(self):
         if not self.record or not self.record_frames:
@@ -603,14 +665,26 @@ def main():
     parser.add_argument("--scenario", action="store_true",
                         help="simulate scripted activity, liquid temperature and input "
                              "over 44 s instead of real sensors")
+    parser.add_argument("--showcase", action="store_true",
+                        help="like --scenario, but the scripted showcase run for a video "
+                             "(%d s: load, overheat, sleep, wake, shake, dance)" % SHOWCASE_LEN_S)
     parser.add_argument("--duration", type=float, default=0.0, help="stop after N seconds")
     parser.add_argument("--record", metavar="PATH.gif",
                         help="with --simulate: save every frame to a GIF (for checking by eye)")
+    parser.add_argument("--record-frames", metavar="DIR",
+                        help="with --simulate: save every rendered frame as DIR/frame_00001.png ... "
+                             "(no real-time sleep; advances 1/fps of simulated time per frame)")
     args = parser.parse_args()
+    if args.showcase:
+        args.scenario = True
     if args.scenario:
         args.simulate = True
     if args.record and not args.simulate:
         parser.error("--record needs --simulate")
+    if args.record_frames and not args.simulate:
+        parser.error("--record-frames needs --simulate")
+    if args.record_frames:
+        os.makedirs(args.record_frames, exist_ok=True)
 
     cfg = load_config()
     setup_logging(cfg["log_level"])
@@ -632,9 +706,11 @@ def main():
             logging.info("another instance is already running")
             return 0
 
-    mode = "simulate+scenario" if args.scenario else ("simulate" if args.simulate else "live")
+    mode = "simulate+showcase" if args.showcase else (
+        "simulate+scenario" if args.scenario else ("simulate" if args.simulate else "live"))
     logging.info("starting (theme=%s, mode=%s)", cfg.get("background", "black"), mode)
-    app = App(cfg, simulate=args.simulate, record=args.record, scenario=args.scenario)
+    app = App(cfg, simulate=args.simulate, record=args.record, scenario=args.scenario,
+              record_frames_dir=args.record_frames, showcase=args.showcase)
     try:
         app.start()
         if args.duration:
