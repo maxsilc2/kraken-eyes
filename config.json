@@ -28,7 +28,7 @@
   "follow_cursor": true,
   "cursor_idle_s": 4.0,
   "owner_gaze": [1.0, 0.0],
-  "liquid_overheat_c": 46.0,
+  "liquid_overheat_c": 50.0,
   "break_after_s": 7200,
   "break_repeat_s": 600,
   "break_reset_idle_s": 300,

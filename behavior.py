@@ -48,9 +48,53 @@ LOAD_TAU_S, FAST_TAU_S, SLOW_TAU_S = 3.0, 0.5, 6.0
 SLEEP_ENTER_LOAD = 0.15
 SLEEP_EXIT_LOAD = 0.25
 SLEEP_EXIT_IDLE_S = 1.0
-STRAIN_ENTER_LOAD = 0.50
+# v14: STRAIN is "the CPU works", from about 30 %. Idle load is 4-6 % (p90 of HAPPY 24 %).
+STRAIN_ENTER_LOAD, STRAIN_EXIT_LOAD = 0.28, 0.20
+STRAIN_MUSIC_ENTER, STRAIN_MUSIC_EXIT = 0.50, 0.40   # with music a light load does not stop the dance
 STRAIN_HOLD_S = 2.0
-STRAIN_EXIT_LOAD = 0.40
+STRAIN_EXIT_HOLD_S = 8.0           # leave only after the load stayed below the exit level this long
+# v14 scale: work = 0 at the first load, 1 at the second (6 s average). The face shows the load.
+WORK_LOAD = (0.25, 0.90)
+WORK_RISE_S, WORK_FALL_S = 1.0, 2.5
+STRAIN_LID = (0.12, 0.22)          # lid = a + b*work
+STRAIN_SLANT, STRAIN_SLANT_FROM = 0.20, 0.4   # angry inner corner at work 1, starts at this work
+STRAIN_PITCH = (-0.03, -0.05)      # head down = a + b*work
+STRAIN_SQ = (0.04, -0.05)          # squash at work 1
+STRAIN_BREATH_S = 1.7              # breathing period at work 1 (awake 3.0, overheat 1.2)
+# Long load: after STRAIN_SETTLE_AFTER_S in STRAIN he gets used to it over STRAIN_SETTLE_RAMP_S:
+# less anger and fewer pushes; the lids still show the load. Out of STRAIN the timer runs back.
+STRAIN_SETTLE_AFTER_S, STRAIN_SETTLE_RAMP_S = 150.0, 20.0
+STRAIN_CALM_LID_K, STRAIN_CALM_SLANT_K = 0.85, 0.3
+
+# v15 sleepy lids (droop, slant): an arc with the outer corners down. Without the negative slant
+# the eye tilt pulls the lid down at the nose, and a sleepy face reads as an angry one.
+SLEEPY_LID = (0.4, -0.5)           # DROWSY, SLEEP, waking up
+TIRED_LID = (0.6, -0.2)
+
+# v13 work: under load he is busy, not possessed. Each feature has an "off" value.
+WORK_ROUND = 0.8                   # the upper lid line is an arc, not a straight cut (droop units)
+WORK_BLINK_K = 1.4                 # concentrating: fewer blinks; off: 1
+WORK_TICK_K = 2.0                  # idle actions are this much rarer
+WORK_TICKS = (("slight", 2.0), ("curious", 1.0))   # no hops, winks or smiles while working
+# Scan: the eyes go along 2-3 lines, then he thinks (up and aside) or checks on the owner.
+SCAN_X, SCAN_Y, SCAN_LINE_DY = 0.50, -0.05, 0.10
+SCAN_FIX_S, SCAN_THINK_S = (0.55, 0.90), (1.6, 2.8)
+SCAN_THINK = (0.55, 0.35)
+SCAN_OWNER_P = 0.3                 # chance to look at the owner instead of thinking
+SCAN_LOAD_K = (1.6, 0.8)           # length of every look at work 0 and 1: he reads faster under load
+SCAN_CALM_K = 1.15                 # settled: every look lasts this much longer
+# Push: a short effort - tighter lids, a fine shiver, release. Only from PUSH_FROM (about 50 % load).
+PUSH_FROM, PUSH_HOLD_S = 0.4, 0.9
+PUSH_EVERY_S, PUSH_LOAD_K = (6.0, 11.0), 2.0   # gap at work 1; this much longer at PUSH_FROM
+PUSH_CALM_K = 3.0                  # settled: this much rarer
+PUSH_IN_F, PUSH_OUT_F = 5, 8
+PUSH_LID, PUSH_SQUINT, PUSH_PITCH, PUSH_SQ = 0.12, 0.06, -0.04, (0.03, -0.04)
+PUSH_SHIVER_PX = 1.2
+PUSH_BLINK_P = 0.6                 # chance of a blink on the release
+# Phew: settled, now and then a sigh, a slow blink and a look at the owner.
+PHEW_EVERY_S, PHEW_LOOK_S = (120.0, 240.0), 1.4
+# Relief: the load is gone after a long strain - a sigh, a slow blink, a content smile.
+RELIEF_MIN_S, RELIEF_GAP_S = 60.0, 120.0   # length of this STRAIN episode, gap between two
 
 SURPRISE_SHARPNESS = 0.35
 SURPRISE_HOLD_S = 1.2
@@ -225,7 +269,7 @@ STARTLE_SLEEP_LOOK_S = 1.0
 STARTLE_SLEEP_CLOSE_S = 1.5        # asleep again over 1.5 s
 
 # v6 overheat (config liquid_overheat_c, off below liquid_hot_full_c): on top of any mood
-OVERHEAT_C_DEFAULT = 46.0
+OVERHEAT_C_DEFAULT = 50.0
 OVERHEAT_BREATH_S, OVERHEAT_BREATH_AMP = 1.2, 1.4
 OVERHEAT_LID, OVERHEAT_DROOP, OVERHEAT_PSCALE = 0.30, 0.5, 0.9
 OVERHEAT_SHAKE_EVERY_S = (15.0, 25.0)
@@ -406,6 +450,9 @@ class Brain:
         self.sharp = 0.0
         self._ema = None
         self.hi_t = 0.0
+        self.lo_t = 0.0                     # time the load has stayed below STRAIN_EXIT_LOAD
+        self.strain_t = 0.0                 # time in STRAIN (runs back outside it)
+        self.calm = 0.0                     # settle weight 0..1, see update()
         self.lonely_after = _number(cfg.get("lonely_after_s"), 600.0)
 
         self.lid = Smooth(0.0, SHAPE_RISE, SHAPE_FALL)
@@ -466,7 +513,10 @@ class Brain:
         self.content_w = Saccade(0.0, fps)     # tick "content": smile weight 0..1
         self.look_pup = Saccade(0.0, fps)      # v8: greet and wake, bigger pupils on the owner
         self.dream_yaw = Saccade(0.0, fps)     # v11: twitch asleep
-        self._tracks = (self.look_pup, self.dream_yaw,
+        self.work = Smooth(0.0, WORK_RISE_S, WORK_FALL_S)      # v14: 0..1, how hard the CPU works
+        self.pitch_work = Smooth(0.0, SHAPE_RISE, SHAPE_FALL)
+        self.push = Saccade(0.0, fps)          # v13: effort weight 0..1
+        self._tracks = (self.look_pup, self.dream_yaw, self.push,
 self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                         self.roll_act, self.yaw_act, self.pitch_mood, self.jump,
                         self.pupil_x, self.pupil_y, self.micro_x, self.micro_y, self.corr_x, self.corr_y,
@@ -491,6 +541,17 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.break_script = Script()
         self.content_script = Script()  # tick "content": entry, hold, exit of the smile
         self.dream_script = Script()    # v11: twitch asleep
+        self.scan_script = Script()     # v13: work gaze, runs all the time in STRAIN
+        self.scan_goal = (0.0, 0.0)
+        self.scan_head = (0.0, 0.0)     # v13: the head faces the page, the eyes read
+        self._head_goal = None          # v13: head goal apart from the look goal, set by _gaze
+        self.push_script = Script()     # v13: one effort
+        self.next_push = None           # v13: STRAIN, countdown to the next effort
+        self.phew_script = Script()     # v13: "phew" (STRAIN) or "relief" (after it)
+        self.phew_kind = None
+        self.next_phew = None           # v13: settled, countdown to the next "phew"
+        self._strain_t0 = 0.0           # v14: start of the STRAIN episode
+        self._relief_t = -1e9           # v13: time of the last relief
         self.next_dream = None          # v11: asleep, countdown to the next twitch
         self.next_tick = random.uniform(TICK_MIN_S, TICK_MAX_S)
         self.owner = self._owner_goal()
@@ -503,7 +564,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.next_shake = None          # overheat: countdown to the next shake off
         self.breath_phase = 0.0         # accumulated, so a change of period does not jump
         self.session_s = 0.0            # break: session timer (input idle below BREAK_ACTIVE_IDLE_S)
-        self.break_due = False          # break: reminder waits for HAPPY or TIRED
+        self.break_due = False          # break: reminder waits for HAPPY, TIRED or STRAIN
         self.break_shown = False        # break: a reminder was shown since the last counted break
         self.break_next = None          # break: countdown to the next reminder
         self.break_welcome = False      # break counted: welcome back on the first input
@@ -613,6 +674,8 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         gap = self.cfg["blink_interval_s"] + random.uniform(0.0, self.cfg["blink_variation_s"])
         if mood == "WATCH":
             gap *= WATCH_BLINK_K
+        elif mood == "STRAIN":
+            gap *= WORK_BLINK_K
         return gap
 
     def _durations(self, scale, hold_f, open_f):
@@ -834,6 +897,115 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.sigh_pitch.aim(0.0, SIGH_BACK_F)
         self.sigh_lid.aim(0.0, SIGH_BACK_F)
 
+    # ----- v13: work under load (generators) ------------------------------
+
+    def _gen_scan(self):
+        """Endless work gaze: 2-3 lines left to right, then a thinking look or the owner."""
+        while True:
+            y = SCAN_Y
+            for _ in range(random.randint(2, 3)):
+                self.scan_head = (0.0, y)
+                n = random.randint(3, 4)
+                for i in range(n):
+                    x = SCAN_X * (2.0 * i / (n - 1) - 1.0)
+                    self.scan_goal = (x + random.uniform(-0.06, 0.06), y + random.uniform(-0.03, 0.03))
+                    yield random.uniform(*SCAN_FIX_S) * self._scan_k()
+                y -= SCAN_LINE_DY
+            if random.random() < SCAN_OWNER_P:
+                self.scan_goal = self.owner
+            else:
+                self.scan_goal = (random.choice((-1.0, 1.0)) * SCAN_THINK[0], SCAN_THINK[1])
+            self.scan_head = self.scan_goal
+            yield random.uniform(*SCAN_THINK_S) * self._scan_k()
+
+    def _scan_k(self):
+        k = SCAN_LOAD_K[0] + (SCAN_LOAD_K[1] - SCAN_LOAD_K[0]) * self.work.value
+        return k * (1.0 + (SCAN_CALM_K - 1.0) * self.calm)
+
+    def _push_gap(self):
+        x = clamp((self.work.value - PUSH_FROM) / (1.0 - PUSH_FROM))
+        return (random.uniform(*PUSH_EVERY_S) * (PUSH_LOAD_K + (1.0 - PUSH_LOAD_K) * x)
+                * (1.0 + (PUSH_CALM_K - 1.0) * self.calm))
+
+    def _gen_push(self):
+        self.push.aim(1.0, PUSH_IN_F)
+        yield self._frames_s(PUSH_IN_F) + PUSH_HOLD_S
+        self.push.aim(0.0, PUSH_OUT_F)
+        yield self._frames_s(2)
+        if self.blink_t is None and random.random() < PUSH_BLINK_P:
+            self.start_blink("normal")
+            self.next_blink = self._next_blink_gap(self.mood)
+        yield self._frames_s(PUSH_OUT_F - 2)
+
+    def _gen_phew(self):
+        yield from self._gen_sigh()
+        self._slow_blink()
+        yield self._frames_s(BLINK_CLOSE_F)
+        self.owner_left = PHEW_LOOK_S
+        yield PHEW_LOOK_S
+
+    def _gen_relief(self):
+        yield from self._gen_sigh()
+        self._slow_blink()
+        yield self._frames_s(sum(BLINK_KINDS["long"]) + BLINK_CLOSE_F) * BLINK_SLOW_SCALE + 0.2
+        if not self.content_script.running and self.joy_timer is None:
+            self.content_script.start(self._gen_content())
+
+    def _slow_blink(self):
+        if self.blink_t is None:
+            self.start_blink("long", BLINK_SLOW_SCALE)
+            self.next_blink = self._next_blink_gap(self.mood)
+
+    def _start_phew(self, kind):
+        logging.info("reaction: %s", kind)
+        self.phew_kind = kind
+        self.phew_script.start(self._gen_phew() if kind == "phew" else self._gen_relief())
+
+    def _reaction_busy(self):
+        """True while a reaction owns the face: no push and no phew on top of it."""
+        return (self.dizzy_t is not None or self.mad_t is not None or self.yawn_t is not None
+                or self.surprise_t is not None or self.joy_timer is not None
+                or self.startle_script.running or self.shake_script.running
+                or self.push_script.running or self.phew_script.running
+                or self.break_script.running or self._owner_look())
+
+    def _update_work(self, dt, mood):
+        """STRAIN: the scan runs all the time, pushes from about 50 % load, settled: a rare "phew"."""
+        load = self._ema[2]
+        self.work.update(clamp((load - WORK_LOAD[0]) / (WORK_LOAD[1] - WORK_LOAD[0]))
+                         if mood == "STRAIN" else 0.0, dt)
+        self.pitch_work.update(STRAIN_PITCH[0] + STRAIN_PITCH[1] * self.work.value
+                               if mood == "STRAIN" else 0.0, dt)
+        if self.phew_script.running and mood not in (
+                ("STRAIN",) if self.phew_kind == "phew" else ("HAPPY", "TIRED")):
+            self.phew_script.stop()
+            self._stop_sigh()
+        if mood == "STRAIN":
+            if not self.scan_script.running:
+                self.scan_script.start(self._gen_scan())
+            if self.next_push is None:
+                self.next_push = self._push_gap()
+                self.next_phew = random.uniform(*PHEW_EVERY_S)
+            if self.work.value >= PUSH_FROM:
+                self.next_push -= dt
+                if self.next_push <= 0.0 and not self._reaction_busy():
+                    self.next_push = self._push_gap()
+                    logging.debug("reaction: push")
+                    self.push_script.start(self._gen_push())
+            if self.calm >= 1.0:
+                self.next_phew -= dt
+                if self.next_phew <= 0.0 and not self._reaction_busy():
+                    self.next_phew = random.uniform(*PHEW_EVERY_S)
+                    self._start_phew("phew")
+        elif self.next_push is not None:
+            self.next_push = self.next_phew = None
+            self.scan_script.stop()
+            self.push_script.stop()
+            self.push.aim(0.0, PUSH_OUT_F)
+        self.scan_script.step(dt)
+        self.push_script.step(dt)
+        self.phew_script.step(dt)
+
     # ----- v6: startle, overheat shake, break ritual (generators) --------
 
     def _gen_startle(self):
@@ -907,7 +1079,8 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         return (self.dizzy_t is not None or self.mad_t is not None or self.yawn_t is not None
                 or self.surprise_t is not None or self.joy_timer is not None
                 or self.wake_t is not None or self.act.running or self.startle_script.running
-                or self.shake_script.running or self.break_script.running)
+                or self.shake_script.running or self.break_script.running
+                or self.push_script.running or self.phew_script.running)
 
     def _start_break(self):
         logging.info("reaction: break reminder (%d min)", int(self.session_s // 60))
@@ -938,7 +1111,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
 
     # ----- load and mood -------------------------------------------------
 
-    def _update_load(self, raw, dt):
+    def _update_load(self, raw, dt, music=False):
         e = self._ema
         if e is None:
             e = self._ema = [raw, raw, raw]
@@ -947,7 +1120,10 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                 e[i] += (raw - e[i]) * (1.0 - math.exp(-dt / tau))
         self.activity = e[0]
         self.sharp = e[1] - e[2]
-        self.hi_t = self.hi_t + dt if self.activity > STRAIN_ENTER_LOAD else 0.0
+        enter = STRAIN_MUSIC_ENTER if music else STRAIN_ENTER_LOAD
+        leave = STRAIN_MUSIC_EXIT if music else STRAIN_EXIT_LOAD
+        self.hi_t = self.hi_t + dt if self.activity > enter else 0.0
+        self.lo_t = self.lo_t + dt if self.activity < leave else 0.0
 
     def _lonely_enabled(self):
         return self.lonely_after < self.sleep_after - self.drowsy_before
@@ -966,9 +1142,9 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         elif act < SLEEP_ENTER_LOAD and idle > self.sleep_after and not blocked:
             return "SLEEP"
 
-        # STRAIN: sustained high load; leave below 0.40.
+        # STRAIN: the CPU works; leave only after the load stayed low for STRAIN_EXIT_HOLD_S.
         if cur == "STRAIN":
-            if act >= STRAIN_EXIT_LOAD:
+            if self.lo_t < STRAIN_EXIT_HOLD_S:
                 return "STRAIN"
         elif self.hi_t > STRAIN_HOLD_S:
             return "STRAIN"
@@ -1017,6 +1193,12 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                          WAKE_OPEN_S, OWNER_FIRST_S)
         elif prev in ("LONELY", "DROWSY") and new == "HAPPY" and idle < SLEEP_EXIT_IDLE_S:
             self._start_greet()
+        if (prev == "STRAIN" and new == "HAPPY" and self.t - self._strain_t0 >= RELIEF_MIN_S
+                and self.t - self._relief_t >= RELIEF_GAP_S and not self._reaction_busy()):
+            self._relief_t = self.t
+            self._start_phew("relief")
+        if new == "STRAIN":
+            self._strain_t0 = self.t
         if prev == "SLEEP" or new == "SLEEP":
             self._stop_startle()                   # a startle never crosses the sleep boundary
         if new == "SLEEP":
@@ -1039,7 +1221,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
 
     def _channels(self, mood):
         """Targets for lid, crescent, slant, mood pitch (the reaction parts come from tracks)."""
-        k = smoothstep(self.activity, 0.5, 0.9) if mood == "STRAIN" else 0.0
+        work = self.work.value
         if mood == "SLEEP":
             lid, crescent = 1.0, 1.0
         elif mood == "DROWSY":
@@ -1047,13 +1229,21 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         elif mood == "TIRED":
             lid, crescent = 0.3, 0.0
         elif mood == "STRAIN":
-            lid, crescent = 0.25 + 0.25 * k, 0.0
+            lid = (STRAIN_LID[0] + STRAIN_LID[1] * work) * (1.0 + (STRAIN_CALM_LID_K - 1.0) * self.calm)
+            crescent = 0.0
         elif mood == "DANCE":
             lid, crescent = DANCE_LID, 0.0
         else:
             lid, crescent = 0.0, 0.0
-        slant = 0.6 * k if mood == "STRAIN" else 0.0
-        pitch = {"DROWSY": -0.12, "TIRED": -0.05, "STRAIN": -0.08}.get(mood, 0.0)
+        slant = 0.0
+        if mood in ("DROWSY", "SLEEP") or self.wake_t is not None:
+            slant = SLEEPY_LID[1]
+        elif mood == "TIRED":
+            slant = TIRED_LID[1]
+        elif mood == "STRAIN":
+            slant = (STRAIN_SLANT * clamp((work - STRAIN_SLANT_FROM) / (1.0 - STRAIN_SLANT_FROM))
+                     * (1.0 + (STRAIN_CALM_SLANT_K - 1.0) * self.calm))
+        pitch = {"DROWSY": -0.12, "TIRED": -0.05}.get(mood, 0.0)
         return lid, crescent, slant, pitch
 
     # ----- gaze, ticks, cursor -------------------------------------------
@@ -1104,6 +1294,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         calm = mood in ("DANCE", "WATCH")              # v10: no eyes-first model here
         self._lead_f = 0 if calm else EYE_LEAD_F
         self._head_share = 1.0
+        self._head_goal = None
         if mood == "WATCH":
             self.glance_t = None
             return WATCH_GAZE[0], clamp(WATCH_GAZE[1] + cfg["gaze_up"], -1.0, 1.0), False
@@ -1122,6 +1313,9 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         elif cursor_active:
             gx, gy = cursor[0], cursor[1] * 0.5          # monitor is above the pump: halve the vertical
             driven = True
+        elif mood == "STRAIN":
+            gx, gy = self.scan_goal                      # v13: busy, see _gen_scan
+            self._head_goal = self.scan_head
         else:
             self.next_wander -= dt
             if self.next_wander <= 0.0:
@@ -1154,6 +1348,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             self.glance_t += dt
             if self.glance_t < GLANCE_OUT_F / self.fps:
                 gx = self.glance_side * 0.8              # out, v10: with the eyes only
+                self._head_goal = None
                 driven = False
                 self._lead_f = GLANCE_LEAD_F
                 self._head_share = 1.0
@@ -1232,6 +1427,9 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             self.pscale.v -= REFOCUS_KICK
         share = 1.0 if sleeping else self._head_share
         hx, hy = gx * share, gy * share
+        if self._head_goal is not None and not sleeping:
+            hx = self._head_goal[0]
+            hy = clamp(self._head_goal[1] + self.cfg["gaze_up"], -1.0, 1.0)
         lead_f = 0 if sleeping else self._lead_f
         if driven != self._lead_driven:               # a wait never carries over a mode switch
             self._lead_driven = driven
@@ -1325,7 +1523,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
 
     def _do_tick(self, mood):
         lonely = mood == "LONELY"
-        items = [("slight", 1.0)] if lonely else TICK_WEIGHTS
+        items = [("slight", 1.0)] if lonely else WORK_TICKS if mood == "STRAIN" else TICK_WEIGHTS
         r = random.random() * sum(w for _, w in items)
         kind = items[-1][0]
         for name, w in items:
@@ -1363,7 +1561,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             lonely_block = mood == "LONELY" and kind != "slight"
             if blocked or moved or lonely_block:
                 self._cancel_action()
-        if self.sigh_script.running and mood != "LONELY":
+        if self.sigh_script.running and mood != "LONELY":      # v13 phew has its own script
             self._stop_sigh()
 
     # ----- main step -----------------------------------------------------
@@ -1391,7 +1589,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             startle_seq, startle_db = 0, 0.0
             bpm, has_bpm = 0.0, False
 
-        self._update_load(raw, dt)
+        self._update_load(raw, dt, music)
         self.sleep_after = _number(inputs.get("sleep_after_s"),
                                    _number(cfg.get("sleep_after_s"), 1800.0))
         self.drowsy_before = _number(inputs.get("drowsy_before_s"), cfg["drowsy_before_s"])
@@ -1536,7 +1734,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         oh_fx = 0.0 if sleeping else oh_k          # asleep only the faster breathing applies
 
         # v6 break reminder: the session timer runs while input idle is under 120 s; a long idle
-        # (break_reset_idle_s) counts as a break and resets it. Shown in HAPPY or TIRED only.
+        # (break_reset_idle_s) counts as a break and resets it. Shown in HAPPY, TIRED and (v14) STRAIN only.
         if idle < BREAK_ACTIVE_IDLE_S:
             self.session_s += dt
             if self.break_next is not None:
@@ -1553,7 +1751,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             self.break_next = None
         if not self.break_shown and self.session_s >= _number(cfg.get("break_after_s"), 7200.0):
             self.break_due = True
-        if self.break_due and mood in ("HAPPY", "TIRED") and not self._break_busy():
+        if self.break_due and mood in ("HAPPY", "TIRED", "STRAIN") and not self._break_busy():
             self._start_break()
         if self.break_welcome and idle < SLEEP_EXIT_IDLE_S:
             self.break_welcome = False
@@ -1575,6 +1773,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.shake_script.step(dt)
         self.break_script.step(dt)
         self.content_script.step(dt)
+        self._update_work(dt, mood)
         # v11 dream twitch: asleep only, every DREAM_EVERY_S.
         if sleeping and DREAM_YAW > 0.0:
             if self.next_dream is None:
@@ -1591,9 +1790,10 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             self.dream_yaw.aim(0.0, SACCADE_F)
         self.dream_script.step(dt)
 
-        # Surprise: sudden rise of load (sharpness), then a 20 s cooldown.
+        # Surprise: sudden rise of load (sharpness), then a 20 s cooldown. v13: not in STRAIN,
+        # he already works and a load that jumps up and down is no news.
         self.surprise_cool = max(0.0, self.surprise_cool - dt)
-        if (not sleeping and self.surprise_t is None and self.surprise_cool <= 0.0
+        if (mood not in ("SLEEP", "STRAIN") and self.surprise_t is None and self.surprise_cool <= 0.0
                 and self.sharp > SURPRISE_SHARPNESS):
             self.surprise_t = 0.0
             self.surprise_cool = SURPRISE_COOLDOWN_S
@@ -1670,11 +1870,13 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         if not sleeping:
             self.next_tick -= dt
             if self.next_tick <= 0.0:
-                self.next_tick = random.uniform(TICK_MIN_S, TICK_MAX_S)
+                self.next_tick = (random.uniform(TICK_MIN_S, TICK_MAX_S)
+                                  * (WORK_TICK_K if mood == "STRAIN" else 1.0))
                 blocked = (mood in ("DANCE", "WATCH") or self.dizzy_t is not None
                            or self.mad_t is not None or self.yawn_t is not None or self.act.running
                            or self.startle_script.running or self.break_script.running
-                           or self.content_script.running)
+                           or self.content_script.running
+                           or self.push_script.running or self.phew_script.running)
                 if not blocked:
                     self._do_tick(mood)
             self.next_blink -= dt
@@ -1707,6 +1909,14 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             self._gaze_blink_now = False
             blink = self._blink_value(dt)
 
+        # Settling: after STRAIN_SETTLE_AFTER_S of load he gets used to it (calm 0 -> 1 over the ramp).
+        # strain_t counts the time in STRAIN and runs back outside it; calm is its smoothstep weight.
+        strain_max = STRAIN_SETTLE_AFTER_S + STRAIN_SETTLE_RAMP_S
+        self.strain_t = clamp(self.strain_t + (dt if mood == "STRAIN" else -dt), 0.0, strain_max)
+        calm_prev = self.calm
+        self.calm = smoothstep(self.strain_t, STRAIN_SETTLE_AFTER_S, strain_max)
+        if mood == "STRAIN" and calm_prev < 0.5 <= self.calm:
+            logging.info("reaction: settled into the load")
         # Lids, crescent, slant, mood pitch.
         lid_t, crescent_t, slant_t, pitch_t = self._channels(mood)
         if self.yawn_t is not None:
@@ -1730,8 +1940,9 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         crescent = self.crescent.update(crescent_t, dt)       # v6 startle factors: after the tracks
         slant_smooth = self.slant.update(slant_t, dt)
         slant = slant_smooth + MAD_SLANT * self.mad_w.value
-        droop_t = 1.0 if (mood in ("DROWSY", "SLEEP") or wake) else 0.0   # TIRED: no droop
-        droop_t = max(droop_t, OVERHEAT_DROOP * oh_fx)
+        droop_t = (SLEEPY_LID[0] if mood in ("DROWSY", "SLEEP") or wake
+                   else TIRED_LID[0] if mood == "TIRED" else 0.0)
+        droop_t = max(droop_t, OVERHEAT_DROOP * oh_fx, WORK_ROUND if mood == "STRAIN" else 0.0)
         droop = self.droop.update(droop_t, dt)
         if pitch_t != self._pitch_target:
             self._pitch_target = pitch_t
@@ -1743,7 +1954,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
 
         # Squash and pupil scale.
         if mood == "STRAIN":
-            sq = (1.04, 0.95)
+            sq = (1.0 + STRAIN_SQ[0] * self.work.value, 1.0 + STRAIN_SQ[1] * self.work.value)
         else:
             sq = (1.0, 1.0)
         if self.yawn_t is not None:
@@ -1777,7 +1988,9 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         lid_cut = 1.0
         if mood not in ("SLEEP", "DROWSY") and j <= 0.0:
             lid_cut = 1.0 - smoothstep(smile, LID_SMILE_LO, LID_SMILE_HI)
-        lid = clamp(lid * lid_cut)
+        push = self.push.value * (1.0 - k)
+        lid = clamp(lid * lid_cut + PUSH_LID * push)
+        smile = max(smile, PUSH_SQUINT * push)     # v13: the lower lid tightens, not a smile
         ps_k =((1.0 - (1.0 - STARTLE_PSCALE) * k) * (1.0 - (1.0 - OVERHEAT_PSCALE) * oh_fx)
                 * (1.0 + (BREAK_PSCALE - 1.0) * self.break_pup.value))
         sq_dx = k * (STARTLE_SQ[0] - 1.0) + stretch * (BREAK_STRETCH_SQ[0] - 1.0)
@@ -1805,6 +2018,8 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
 
         # Breathing: always; slower and deeper in SLEEP.
         base_period, amp = BREATH_SLEEP if sleeping else BREATH_AWAKE
+        if not sleeping:                   # v14: he breathes faster as the load grows
+            base_period += (STRAIN_BREATH_S - base_period) * self.work.value
         # overheat: period and amplitude move to 1.2 s and x1.4 (also asleep: faster breathing only);
         # the phase is accumulated so the change of period does not jump
         period = base_period + (OVERHEAT_BREATH_S - base_period) * oh_k
@@ -1815,11 +2030,10 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         breath_y = BREATH_PX * amp * math.sin(phi)
         breath_pupil = PUPIL_BREATH_Y * amp * math.sin(phi - 0.45)
 
-        # Light shiver of the head in STRAIN: +-1.5 px at 2 Hz (sine, not random per frame).
-        shake_x, shake_y = 0.0, 0.0
-        if mood == "STRAIN":
-            w = 2.0 * math.pi * 2.0 * self.t
-            shake_x, shake_y = 1.5 * math.sin(w), 1.5 * math.cos(w)
+        # v13: a light shiver of the head (2 Hz, sine), only during a push.
+        w = 2.0 * math.pi * 2.0 * self.t
+        shiver = PUSH_SHIVER_PX * push
+        shake_x, shake_y = shiver * math.sin(w), 0.5 * shiver * math.cos(w)
 
         # Actions and reactions added on top of the saccades.
         jump = self.jump.value
@@ -1836,14 +2050,15 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         roll = (self.roll_g.value + self.roll_act.value + dance_roll + (dizzy_roll or 0.0)
                 + self.break_roll.value)
         pitch = (self.pitch.value + self.pitch_mood.value + surp * 0.10 + mad_w * MAD_PITCH
-                 + sad * SAD_PITCH + self.sigh_pitch.value + k * STARTLE_PITCH)
+                 + sad * SAD_PITCH + push * PUSH_PITCH + self.pitch_work.value + self.sigh_pitch.value + k * STARTLE_PITCH)
         yaw = self.yaw.value + self.yaw_act.value + self.shake_off.value + self.dream_yaw.value
         off = (self.off_x.value + shake_x,
                self.off_y.value + breath_y + shake_y + dance_nod_px + JUMP_Y_PX * jump
                - STARTLE_OFF_Y_PX * k)
-        squash = (self.squash_x.x + sq_add[0] + JUMP_SQ[0] * jump + 0.08 * surp + sq_dx,
+        squash = (self.squash_x.x + sq_add[0] + JUMP_SQ[0] * jump + 0.08 * surp + sq_dx
+                  + PUSH_SQ[0] * push,
                   self.squash_y.x + sq_add[1] + dance_nod_sq + JUMP_SQ[1] * jump
-                  + 0.08 * surp + self.sigh_sq.value + sq_dy)
+                  + 0.08 * surp + self.sigh_sq.value + sq_dy + PUSH_SQ[1] * push)
         # v9 pupil inertia: the followers chase the head rotation of this frame.
         self.lag_yaw.target = yaw
         self.lag_pitch.target = pitch

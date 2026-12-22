@@ -59,7 +59,7 @@ DEFAULTS = {
     "follow_cursor": True,
     "cursor_idle_s": 4.0,
     "owner_gaze": [1.0, 0.0],         # where the owner sits: gaze goal x (+1 = the pump's own left), y
-    "liquid_overheat_c": 46.0,        # overheat (panting, heavy lids) from this liquid temperature
+    "liquid_overheat_c": 50.0,        # overheat (panting, heavy lids) from this liquid temperature
     "break_after_s": 7200,            # first break reminder after this much session time
     "break_repeat_s": 600,            # then again every this many seconds until a break
     "break_reset_idle_s": 300,        # this long without input counts as a break (timer resets)
@@ -275,7 +275,7 @@ def scenario_at(t):
     if t < 21.0:
         return 0.80, 44.0, circle(8.0), t - 8.0, None, False
     if t < 28.0:
-        return 0.30, 47.0, circle(8.0), t - 8.0, None, False
+        return 0.30, 51.0, circle(8.0), t - 8.0, None, False
     if t < 38.0:
         return 0.02, 40.0, circle(8.0), 15.0 + (t - 28.0) * 2.0, None, False
     if t < 44.0:
@@ -312,9 +312,9 @@ def scenario_showcase_at(t):
         # 38 -> 45 C linearly by 13 s, then held (was 6-16 s: heat reached red only at ~19 s)
         return 0.95, min(45.0, 38.0 + (t - 6.0)), circle(t), 0.0, None, False
     if t < 24.0:
-        return 0.20, 47.0, circle(t), 0.0, None, False                        # overheat on
+        return 0.20, 51.0, circle(t), 0.0, None, False                        # overheat on
     if t < 26.0:
-        return 0.10, 47.0 - 3.5 * (t - 24.0), circle(t), 0.0, None, False     # 47 -> 40 C
+        return 0.10, 51.0 - 5.5 * (t - 24.0), circle(t), 0.0, None, False     # 51 -> 40 C
     if t < 34.0:
         return 0.02, 38.0, still, 5.0 * (t - 26.0), None, False               # idle 0 -> 40 s
     if t < 38.0:

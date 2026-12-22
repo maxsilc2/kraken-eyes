@@ -17,7 +17,7 @@ Two animated eyes on the 320x320 LCD of an NZXT Kraken Z pump. They blink, look 
 - **Looks around** when idle, and **follows the cursor** while it moves. The pupils move first and the head follows; a short glance is done with the eyes alone.
 - **Sleeps** after a period without keyboard or mouse input (by default this follows the Windows display timeout). The eyes close into arcs, the screen dims, and it wakes on input.
 - **Gets drowsy** shortly before sleep, and occasionally gets tired or yawns.
-- **Squints under load** when CPU usage stays high (GPU load is ignored).
+- **Works under load.** From about 30 % CPU the eyes read along lines; the higher the load, the tighter the squint, the faster the reading and the breathing. After a couple of minutes it settles, and it sighs with relief when the load is gone (GPU load is ignored).
 - **Turns red** when the liquid temperature rises (the eye colour shifts from cyan to red), and pants and droops when it overheats.
 - **Dances to music**: it detects music from the sound coming out of the speakers (loopback capture, no microphone) and bobs to the beat.
 - **Reacts** to sudden loud sounds, sudden load spikes, and reminds you to take a break after a long session.
@@ -101,7 +101,7 @@ The simulator renders the same eyes without touching the LCD or any sensors.
 | `follow_cursor` | true | Follow the mouse cursor. |
 | `cursor_idle_s` | 4.0 | Seconds without cursor movement before the eyes stop following it. |
 | `owner_gaze` | `[1.0, 0.0]` | Gaze target for the owner (where the person using the computer sits): x from -1 to 1, where +1 is the pump's own left, and y. |
-| `liquid_overheat_c` | 46.0 | Liquid temperature (C) that turns on the overheat reaction (panting, heavy lids). |
+| `liquid_overheat_c` | 50.0 | Liquid temperature (C) that turns on the overheat reaction (panting, heavy lids). |
 | `break_after_s` | 7200 | Session time (s) before the first break reminder. |
 | `break_repeat_s` | 600 | Seconds between reminders until a break is taken. |
 | `break_reset_idle_s` | 300 | Seconds without input that count as a break and reset the timer. |
