@@ -61,6 +61,9 @@ STRAIN_SLANT, STRAIN_SLANT_FROM = 0.20, 0.4   # angry inner corner at work 1, st
 STRAIN_PITCH = (-0.03, -0.05)      # head down = a + b*work
 STRAIN_SQ = (0.04, -0.05)          # squash at work 1
 STRAIN_BREATH_S = 1.7              # breathing period at work 1 (awake 3.0, overheat 1.2)
+# v17: with music he breathes to the beat under load: one breath per two hits, down on one, up on
+# the next. The phase is caught up by at most this part of the breathing speed, so nothing jerks.
+STRAIN_BEAT_CATCH = 0.5
 # Long load: after STRAIN_SETTLE_AFTER_S in STRAIN he gets used to it over STRAIN_SETTLE_RAMP_S:
 # less anger and fewer pushes; the lids still show the load. Out of STRAIN the timer runs back.
 STRAIN_SETTLE_AFTER_S, STRAIN_SETTLE_RAMP_S = 150.0, 20.0
@@ -116,15 +119,15 @@ JOY_HOLD_S, GREET_HOLD_S = 1.0, 1.2
 JOY_PSCALE = 1.1
 
 # DANCE (music). v8: eyes stay open and round (a half smile cut the pupil and read as a squint);
-# the joy is a full "^ ^" for DANCE_HAPPY_BEATS beats every DANCE_HAPPY_EVERY_BEATS beats.
+# the joy is a full "^ ^" for DANCE_HAPPY_BEATS beats, v16: every DANCE_HAPPY_GAP_S, on a bar line.
 DANCE_SMILE, DANCE_LID = 0.0, 0.0
 # v8b: the dance alternates two faces, open eyes and a squint (smile 0.35 from below);
 # every "^ ^" switches the face, so the change hides behind it.
 DANCE_SQUINT_SMILE = 0.35
 DANCE_PSCALE = 1.06                # pupils a little bigger while dancing
-DANCE_HAPPY_EVERY_BEATS, DANCE_HAPPY_BEATS = 16, 2
-DANCE_HAPPY_FREE_S = 10.0          # no tempo: a "^ ^" this often, for 1.2 s
-DANCE_HAPPY_FREE_HOLD_S = 1.2
+DANCE_HAPPY_GAP_S = 30.0           # with or without a tempo (was 16 beats: every 7 s at 140 bpm)
+DANCE_BAR_BEATS, DANCE_HAPPY_BEATS = 4, 2
+DANCE_HAPPY_FREE_HOLD_S = 1.2      # no tempo: the "^ ^" holds this long
 DANCE_WANDER_K = 2.0
 DANCE_ROLL = 0.18
 DANCE_NOD_PX, DANCE_NOD_SQ = 4.0, 0.04
@@ -132,6 +135,16 @@ DANCE_MIN_CONF = 0.2
 DANCE_FREE_PERIOD_S = 2.4          # no tempo yet: free sway, half DANCE_ROLL, this period
 DANCE_BPM_BLEND_S = 0.5            # tempo appears or goes: the beat weight moves over this time
 DANCE_JOY_GAP_S = 60.0             # joy on DANCE entry only if DANCE ended this long ago
+# v16 rap (dense bass, media.py): the head nods, sharp down on the hit and slowly back up. A cool
+# face: heavy flat lids, no "^ ^", no joy on entry, no side sway.
+RAP_LID, RAP_LID_NOD = 0.30, 0.08  # resting lid, and this much more at the bottom of the nod
+RAP_SLANT, RAP_SLANT_NOD = -0.12, -0.22   # flat lids: the nod tilts the inner corners down (angry)
+RAP_NOD_PITCH = -0.24              # rad at the bottom, down is negative
+RAP_NOD_PX, RAP_NOD_SQ = 9.0, -0.05
+RAP_DOWN, RAP_UP = 0.22, 0.62      # parts of the period: the drop before the hit, the way back
+RAP_LEAD_S = 0.08                  # the frame reaches the LCD later than the sound: nod earlier
+RAP_BLEND_S = 0.6                  # sway <-> nod
+RAP_CATCH = 0.35                   # the sensor moved to another beat: catch up, periods per second
 LID_SMILE_LO, LID_SMILE_HI = 0.1, 0.3   # the lids close as the smile rises over this range
 
 # typing (input < 1 s ago, cursor still >= 1.5 s), gaze down, hold 1.5 s after
@@ -301,6 +314,15 @@ def smoothstep(v, lo, hi):
         return 1.0 if v >= hi else 0.0
     t = clamp((v - lo) / (hi - lo))
     return t * t * (3.0 - 2.0 * t)
+
+
+def _nod_curve(p):
+    """v16 rap nod: depth 0..1 at the phase p of the nod period, 1 on the hit (p = 0).
+    A fast drop into the hit, then a slow way back up."""
+    if p < RAP_UP:
+        return 1.0 - smoothstep(p, 0.0, RAP_UP)
+    x = (p - (1.0 - RAP_DOWN)) / RAP_DOWN
+    return x * x if x > 0.0 else 0.0
 
 
 def _base_curve(x):
@@ -570,8 +592,12 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         self.break_welcome = False      # break counted: welcome back on the first input
         self.welcome_t = None           # s since the welcome smile started
         self._beat_w = 0.0              # DANCE: weight of the beat sway (0 free sway .. 1 beat)
+        self.rap = False                # v16: the music is rap (dense bass)
+        self._rap_w = 0.0               # v16: weight of the rap nod (0 sway .. 1 nod)
+        self.rap_nod = 0.0              # v16: nod depth 0..1 of this frame, weight included
+        self._nod_phase, self._nod_period = 0.0, 0.85   # v16: last nod grid from the sensor
         self._dance_left_t = None       # time DANCE last ended, None before the first DANCE
-        self.dance_happy_left = DANCE_HAPPY_FREE_S   # v8: DANCE without tempo, s to the next "^ ^"
+        self.dance_happy_left = DANCE_HAPPY_GAP_S    # DANCE: s to the next "^ ^"
         self.dance_happy_hold = None    # v8: a "^ ^" waiting for a blink or a joy to end (hold, s)
         self.dance_squint = False       # v8b: dance face, open (False) or squint (True)
         self.dance_roll_v = 0.0         # last DANCE roll and nod (for checks and logs)
@@ -1216,7 +1242,8 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             self._dance_left_t = self.t
         if new == "DANCE":
             # joy on entry, but not again within DANCE_JOY_GAP_S of leaving DANCE (first entry: always)
-            if self._dance_left_t is None or self.t - self._dance_left_t >= DANCE_JOY_GAP_S:
+            if (not self.rap and (self._dance_left_t is None
+                                  or self.t - self._dance_left_t >= DANCE_JOY_GAP_S)):
                 self._start_joy("music", JOY_HOLD_S)
 
     def _channels(self, mood):
@@ -1232,7 +1259,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             lid = (STRAIN_LID[0] + STRAIN_LID[1] * work) * (1.0 + (STRAIN_CALM_LID_K - 1.0) * self.calm)
             crescent = 0.0
         elif mood == "DANCE":
-            lid, crescent = DANCE_LID, 0.0
+            lid, crescent = (RAP_LID if self.rap else DANCE_LID), 0.0
         else:
             lid, crescent = 0.0, 0.0
         slant = 0.0
@@ -1243,6 +1270,8 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         elif mood == "STRAIN":
             slant = (STRAIN_SLANT * clamp((work - STRAIN_SLANT_FROM) / (1.0 - STRAIN_SLANT_FROM))
                      * (1.0 + (STRAIN_CALM_SLANT_K - 1.0) * self.calm))
+        elif mood == "DANCE" and self.rap:
+            slant = RAP_SLANT
         pitch = {"DROWSY": -0.12, "TIRED": -0.05}.get(mood, 0.0)
         return lid, crescent, slant, pitch
 
@@ -1584,10 +1613,16 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             startle_db = _number(music_in.get("startle_db"), 0.0)
             bpm = _number(music_in.get("bpm"), 0.0)
             has_bpm = bpm > 0.0                                    # None or missing: no tempo
+            rap = music and bool(music_in.get("rap"))
+            grid_phase = music_in.get("nod_phase") if music else None   # None: no beat grid yet
+            nod_phase = grid_phase if rap else None
+            nod_period = _number(music_in.get("nod_period"), 0.0)
         else:
             beat_phase, beat_conf = 0.0, 0.0
             startle_seq, startle_db = 0, 0.0
             bpm, has_bpm = 0.0, False
+            rap, grid_phase, nod_phase, nod_period = False, None, None, 0.0
+        self.rap = rap
 
         self._update_load(raw, dt, music)
         self.sleep_after = _number(inputs.get("sleep_after_s"),
@@ -1811,6 +1846,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         # DANCE: beat-locked sway, nod and squash. The beat index counts wraps of the phase.
         # v7: no tempo (bpm None) - free sway at half DANCE_ROLL, no nod, no squash. With a tempo the
         # beat sway takes over over DANCE_BPM_BLEND_S (weight _beat_w), so there is no jump.
+        # v16: with rap the sway gives way to the nod (weight _rap_w, over RAP_BLEND_S).
         dance_roll = dance_nod_px = dance_nod_sq = 0.0
         if mood == "DANCE":
             amp = 0.5 if beat_conf < DANCE_MIN_CONF else 0.5 + 0.5 * beat_conf
@@ -1818,15 +1854,21 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
             if wrapped:
                 self.beat_index += 1
             self.beat_prev = beat_phase
-            # v8: a full "^ ^" now and then: every 16 beats with a tempo, every 10 s without one.
+            # v8: a full "^ ^" now and then, v16: every DANCE_HAPPY_GAP_S; with a tempo it waits for
+            # a bar line. Never with rap.
             self.dance_happy_left -= dt
             happy_hold = None
-            if has_bpm and wrapped and self.beat_index % DANCE_HAPPY_EVERY_BEATS == 0:
-                happy_hold = DANCE_HAPPY_BEATS * 60.0 / bpm
-            elif not has_bpm and self.dance_happy_left <= 0.0:
-                happy_hold = DANCE_HAPPY_FREE_HOLD_S
+            if rap:
+                self.dance_happy_left = DANCE_HAPPY_GAP_S
+                self.dance_happy_hold = None
+                self.dance_squint = False
+            elif self.dance_happy_left <= 0.0:
+                if not has_bpm:
+                    happy_hold = DANCE_HAPPY_FREE_HOLD_S
+                elif wrapped and self.beat_index % DANCE_BAR_BEATS == 0:
+                    happy_hold = DANCE_HAPPY_BEATS * 60.0 / bpm
             if happy_hold is not None:
-                self.dance_happy_left = DANCE_HAPPY_FREE_S
+                self.dance_happy_left = DANCE_HAPPY_GAP_S
                 self.dance_happy_hold = happy_hold        # waits for a running blink or joy
             if (self.dance_happy_hold is not None and self.joy_timer is None
                     and self.blink_t is None):
@@ -1856,9 +1898,26 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         else:
             self.beat_prev = None
             self._beat_w = 0.0
-            self.dance_happy_left = DANCE_HAPPY_FREE_S
+            self.dance_happy_left = DANCE_HAPPY_GAP_S
             self.dance_happy_hold = None
             self.dance_squint = False
+        nodding = mood == "DANCE" and nod_phase is not None and nod_period > 0.0
+        if nodding:
+            self._nod_period = nod_period
+        # The nod runs in its own tempo (also while it fades out) and follows the sensor's grid; a
+        # jump of the grid to another beat is caught up smoothly.
+        self._nod_phase = (self._nod_phase + dt / self._nod_period) % 1.0
+        if nodding:
+            err = (nod_phase + RAP_LEAD_S / nod_period - self._nod_phase + 0.5) % 1.0 - 0.5
+            step = RAP_CATCH * dt if self._rap_w > 0.0 else 1.0
+            self._nod_phase = (self._nod_phase + clamp(err, -step, step)) % 1.0
+        step = dt / RAP_BLEND_S
+        self._rap_w = clamp(self._rap_w + (step if nodding else -step))
+        self.rap_nod = _nod_curve(self._nod_phase) * self._rap_w
+        sway = 1.0 - self._rap_w
+        dance_roll *= sway
+        dance_nod_px = dance_nod_px * sway + RAP_NOD_PX * self.rap_nod
+        dance_nod_sq = dance_nod_sq * sway + RAP_NOD_SQ * self.rap_nod
         self.dance_roll_v = dance_roll
         self.dance_nod_v = dance_nod_px
 
@@ -1936,7 +1995,8 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
                 and mood not in ("SLEEP", "DANCE", "WATCH")):
             lid_gaze_t = GAZE_LID_MAX * smoothstep(-self.gaze_aim[1], GAZE_LID_FROM, GAZE_LID_FULL)
         lid_gaze = self.lid_gaze.update(lid_gaze_t, dt)
-        lid = clamp(max(lid_base, MAD_LID * self.mad_w.value) + self.sigh_lid.value + lid_gaze)
+        lid = clamp(max(lid_base, MAD_LID * self.mad_w.value) + self.sigh_lid.value + lid_gaze
+                    + RAP_LID_NOD * self.rap_nod)
         crescent = self.crescent.update(crescent_t, dt)       # v6 startle factors: after the tracks
         slant_smooth = self.slant.update(slant_t, dt)
         slant = slant_smooth + MAD_SLANT * self.mad_w.value
@@ -1962,7 +2022,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         joy_ps = JOY_PSCALE - 1.0
         ps_base = 1.0 + joy_ps * max(self.joy.value, 1.0 if mood == "WATCH" else 0.0)
         self.squash_x.target, self.squash_y.target = sq
-        ps_base *= DANCE_PSCALE if mood == "DANCE" else 1.0
+        ps_base *= DANCE_PSCALE if mood == "DANCE" and not rap else 1.0
         ps_base *= 1.0 + (OWNER_PSCALE - 1.0) * self.look_pup.value       # v8: "oh, it's you"
         self.pscale.target = ps_base * self.breath_p.value * (1.0 + SAD_PSCALE * self.sad.value)
         self.breath_p.update(self.breath_target if not sleeping else 1.0, dt)
@@ -1981,7 +2041,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         stretch = self.stretch.value
         lid = clamp(lid * (1.0 - k) * (1.0 - j) + STARTLE_SLEEP_LID * j)
         crescent = crescent * (1.0 - j)
-        slant = slant_smooth * (1.0 - k) + MAD_SLANT * self.mad_w.value
+        slant = (slant_smooth + RAP_SLANT_NOD * self.rap_nod) * (1.0 - k) + MAD_SLANT * self.mad_w.value
         smile = smile_pre * (1.0 - k)
         # v7: the lids close as the smile rises, so a smile never reads as a suspicious squint.
         # Not asleep (SLEEP, DROWSY) and not in the asleep startle (j > 0). Blink is not touched.
@@ -2024,7 +2084,15 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         # the phase is accumulated so the change of period does not jump
         period = base_period + (OVERHEAT_BREATH_S - base_period) * oh_k
         amp = amp * (1.0 + (OVERHEAT_BREATH_AMP - 1.0) * oh_k)
-        self.breath_phase += 2.0 * math.pi * dt / period
+        on_beat = mood == "STRAIN" and not self.oh_on and grid_phase is not None and nod_period > 0.0
+        if on_beat:                        # v17: half a breath per hit, the hit is a turning point
+            period = 2.0 * nod_period
+        step = 2.0 * math.pi * dt / period
+        self.breath_phase += step
+        if on_beat:
+            want = math.pi * (grid_phase + RAP_LEAD_S / nod_period + 0.5)
+            err = (want - self.breath_phase + 0.5 * math.pi) % math.pi - 0.5 * math.pi
+            self.breath_phase += clamp(err, -STRAIN_BEAT_CATCH * step, STRAIN_BEAT_CATCH * step)
         phi = self.breath_phase
         sq_add = (0.02 * amp * math.sin(phi), 0.025 * amp * math.sin(phi + math.pi))
         breath_y = BREATH_PX * amp * math.sin(phi)
@@ -2050,6 +2118,7 @@ self.yaw, self.pitch, self.off_x, self.off_y, self.roll_g,
         roll = (self.roll_g.value + self.roll_act.value + dance_roll + (dizzy_roll or 0.0)
                 + self.break_roll.value)
         pitch = (self.pitch.value + self.pitch_mood.value + surp * 0.10 + mad_w * MAD_PITCH
+                 + RAP_NOD_PITCH * self.rap_nod
                  + sad * SAD_PITCH + push * PUSH_PITCH + self.pitch_work.value + self.sigh_pitch.value + k * STARTLE_PITCH)
         yaw = self.yaw.value + self.yaw_act.value + self.shake_off.value + self.dream_yaw.value
         off = (self.off_x.value + shake_x,

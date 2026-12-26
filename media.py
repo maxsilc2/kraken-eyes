@@ -79,6 +79,22 @@ TEMPO_PREF_SIGMA_OCT = 1.0  # ширина предпочтения, в окта
 BEAT_CONF_FULL_R = 0.4      # beat_conf = r темпа / 0.4, обрезано до 0..1
 
 BPM_LO, BPM_HI = 70.0, 180.0
+
+# рэп: плотный бас. Доля полос 40-150 Гц в энергии кадра, медиана по нетихим кадрам WIN_S.
+# Замеры: рэп (Spotify, 140 BPM) 0.85; EDM 0.46, поп 0.37, прочее < 0.15.
+RAP_ON, RAP_OFF = 0.65, 0.50
+RAP_ON_TICKS, RAP_OFF_TICKS = 6, 12     # 3 с подряд выше RAP_ON - вход, 6 с ниже RAP_OFF - выход
+RAP_SAME_OFF_TICKS = 60     # тот же трек (название не сменилось): выход через 30 с, проигрыш не сбивает
+NOD_BPM_LO, NOD_BPM_HI = 55.0, 110.0    # кивков в минуту: ровно октава, 140 BPM -> 70
+NOD_LAGS = (0.5, 1, 2, 4)   # темп: повторяемость ударов на стольких кивках (4 кивка - два такта)
+NOD_MIN_S = 6.0             # меньше звука трека - сетку не ищем
+NOD_TEMPO_TAU_S = 30.0      # память оценок темпа
+NOD_PHASE_TAU_S = 15.0      # память профиля ударов внутри кивка
+NOD_TEMPO_MARGIN = 0.05     # другой темп должен быть лучше на столько (оценка около 0..2)
+NOD_PHASE_MARGIN = 1.15     # другая доля должна быть сильнее во столько раз
+NOD_BINS = 32               # шаг профиля - 1/32 кивка
+NOD_PULL = 0.3              # доля поправки фазы за тик (2 Гц)
+NOD_LAG_S = 0.02            # онсет в огибающей позже удара (окно кадра 43 мс)
 BONUS_2L = 0.10             # бонус за пик на удвоенном лаге (устойчивый метр)
 MIN_ONSETS = 8              # B считается, только если в окне не меньше стольких пиков онсетов
 ONSET_PEAK_MIN_S = 0.15     # минимальный разнос пиков онсетов, с
@@ -147,6 +163,14 @@ def _runs(mask: np.ndarray) -> np.ndarray:
     return np.where(d == -1)[0] - np.where(d == 1)[0]
 
 
+def _rise(E: np.ndarray) -> np.ndarray:
+    """Рост уровня полос от кадра к кадру, дБ. Возврат звука после пропуска записи (кадры _SILENT_E,
+    бывает при занятом процессоре) - не удар: такой скачок в разы выше любого удара и глушит ритм."""
+    d = np.maximum(np.diff(E, axis=0, prepend=E[:1]), 0.0)
+    d[1:][E[:-1].max(axis=1) <= _SILENT_E[0] + 0.1] = 0.0
+    return d
+
+
 def _onset_peaks(onn: np.ndarray) -> np.ndarray:
     """Пики огибающей онсетов над адаптивным порогом (среднее + 2 std окна), разнос >= ONSET_PEAK_MIN_S."""
     if onn.size < 3:
@@ -172,10 +196,9 @@ def _tempo(sil: np.ndarray, E: np.ndarray):
     N = sil.size
     if N < _MIN_FRAMES or N <= _MAXLAG + 1 or not (~sil).any():
         return None, 0.0
-    flux_all = np.zeros(N)
-    flux_all[1:] = np.maximum(np.diff(E, axis=0), 0.0).sum(axis=1)
-    flux_low = np.zeros(N)
-    flux_low[1:] = np.maximum(np.diff(E[:, _LOW], axis=0), 0.0).sum(axis=1)
+    d = _rise(E)
+    flux_all = d.sum(axis=1)
+    flux_low = d[:, _LOW].sum(axis=1)
     k = max(1, int(round(ONSET_MA_S * FPS)))
     ker = np.ones(k) / k
     best = None                              # (взвешенное r, огибающая, индекс лага, r)
@@ -267,6 +290,142 @@ class _Hyst:
         return self.on
 
 
+def _bass_share(sil: np.ndarray, E: np.ndarray) -> float:
+    """Доля полос _LOW (40-150 Гц) в энергии кадра, медиана по нетихим кадрам; 0 в тишине."""
+    if sil.all():
+        return 0.0
+    P = 10.0 ** (E[~sil] / 10.0)
+    return float(np.median(P[:, _LOW].sum(axis=1) / P.sum(axis=1)))
+
+
+class _RapHyst:
+    """Гистерезис «рэп» по доле баса, раз в тик. title - подпись трека, если известна."""
+
+    def __init__(self):
+        self.on = False
+        self.n = 0            # подряд тиков за смену состояния
+        self.title = ""       # последний трек, в котором был плотный бас
+
+    def feed(self, bass: float, title: str = "") -> bool:
+        flip = bass < RAP_OFF if self.on else bass >= RAP_ON
+        self.n = self.n + 1 if flip else 0
+        if bass >= RAP_ON:
+            self.title = title
+        need = RAP_ON_TICKS
+        if self.on:
+            need = RAP_SAME_OFF_TICKS if title and title == self.title else RAP_OFF_TICKS
+        if self.n >= need:
+            self.on = not self.on
+            self.n = 0
+        return self.on
+
+
+_NOD_P = 60.0 / NOD_BPM_HI * (NOD_BPM_HI / NOD_BPM_LO) ** (np.arange(241) / 240.0)   # с, шаг 0.3 %
+
+
+def _nod_env(E: np.ndarray) -> np.ndarray:
+    """Огибающая ударов: онсеты всех полос + онсеты баса, каждая по своей p95."""
+    d = _rise(E)
+    ker = np.ones(int(round(ONSET_MA_S * FPS)))
+    ker /= ker.size
+    env = np.zeros(E.shape[0])
+    for flux in (d.sum(axis=1), d[:, _LOW].sum(axis=1)):
+        on = np.maximum(flux - np.convolve(flux, ker, mode="same"), 0.0)
+        env += np.minimum(on / (np.percentile(on, 95) + 1e-9), 1.5)
+    return env
+
+
+def _nod_phase(now: float, anchor: float, period):
+    """Фаза кивка 0..1 (0 - удар) или None, если сетки ещё нет."""
+    return None if period is None else ((now - anchor + NOD_LAG_S) / period) % 1.0
+
+
+class _NodClock:
+    """Часы кивка: фаза 0 - удар. Темп и сильная доля копятся по треку, раз в тик.
+
+    Темп: автокорреляция ударов на NOD_LAGS сразу. Один лаг путает рэп с синкопами (89 вместо
+    66, 103 вместо 77), а на половине кивка и на целых тактах ложный темп разваливается.
+    Доля: средняя сила ударов в каждой 1/32 кивка; на другую долю переходим, только если
+    она заметно сильнее. Между тиками фаза идёт сама.
+    """
+
+    def __init__(self):
+        self.period = None       # с; None - сетки ещё нет, кивать нечем
+        self.anchor = 0.0        # время одного из ударов (по огибающей)
+        self._restart("", -1e9)
+
+    def _restart(self, title, now):
+        self.title = title
+        self.t0 = now
+        self.score, self.score_w = np.zeros(_NOD_P.size), 0.0
+        self.prof, self.prof_w = np.zeros(NOD_BINS), 0.0
+
+    def feed(self, now: float, E: np.ndarray, title: str = ""):
+        """now - время последнего кадра E, E - окно темпа. Новый трек - оценки с нуля, а пока
+        его звука меньше NOD_MIN_S, голова качается в прежнем темпе."""
+        if title != self.title:
+            self._restart(title, now)
+        n = min(E.shape[0], int((now - self.t0) * FPS))
+        if n < NOD_MIN_S * FPS:
+            return
+        env = _nod_env(E[-n:])
+        x = env - env.mean()
+        ac0 = float(x @ x)
+        if ac0 <= 1e-9:
+            return
+        top = min(n - 1, int(4 * _NOD_P[-1] * FPS) + 2)
+        r = np.array([float(x[: n - lg] @ x[lg:]) for lg in range(top)]) / ac0
+        lags = _NOD_P * FPS
+        k = 1.0 - 1.0 / ANALYSIS_HZ / NOD_TEMPO_TAU_S
+        self.score = self.score * k + sum(np.interp(m * lags, np.arange(top), r) for m in NOD_LAGS)
+        self.score_w = self.score_w * k + 1.0
+        old = self.period
+        self._pick_period(self.score / self.score_w)
+        if old is None or abs(self.period / old - 1.0) > 0.04:      # новый темп - новая сетка
+            self.prof, self.prof_w = np.zeros(NOD_BINS), 0.0
+        self._track_phase(now, env)
+
+    def _pick_period(self, s):
+        i = int(np.argmax(s))
+        if self.period is not None and self.score_w > 2.0:
+            near = np.abs(_NOD_P / self.period - 1.0) < 0.03
+            if near.any():
+                j = int(np.argmax(np.where(near, s, -9.0)))
+                if s[i] - s[j] < NOD_TEMPO_MARGIN:
+                    i = j
+        off = 0.0
+        if 0 < i < s.size - 1:
+            den = s[i - 1] - 2.0 * s[i] + s[i + 1]
+            off = max(-0.5, min(0.5, 0.5 * (s[i - 1] - s[i + 1]) / den)) if den < 0 else 0.0
+        self.period = float(np.interp(i + off, np.arange(s.size), _NOD_P))
+
+    def _track_phase(self, now, env):
+        P = self.period
+        self.anchor += math.floor((now - self.anchor) / P) * P             # последний удар до now
+        last = env.size - 1
+        ages = ((now - self.anchor) - np.arange(NOD_BINS) / NOD_BINS * P) % P * FPS
+        ages = ages[:, None] + P * FPS * np.arange(int(last / (P * FPS)))[None, :]
+        prof = np.interp(last - ages, np.arange(env.size), env).mean(axis=1)
+        k = 1.0 - 1.0 / ANALYSIS_HZ / NOD_PHASE_TAU_S
+        self.prof = self.prof * k + prof
+        fresh = self.prof_w == 0.0
+        self.prof_w = self.prof_w * k + 1.0
+        p = self.prof / self.prof_w
+        p = 0.25 * np.roll(p, 1) + 0.5 * p + 0.25 * np.roll(p, -1)
+        i = int(np.argmax(p))
+        near = [int(b) for b in np.arange(-3, 4) % NOD_BINS]
+        j = max(near, key=lambda b: p[b])
+        if fresh or (i not in near and p[i] > NOD_PHASE_MARGIN * p[j]):
+            self.anchor += i / NOD_BINS * P                                 # другая доля сильнее
+            self.prof = np.roll(self.prof, -i)
+            return
+        d = (j + NOD_BINS // 2) % NOD_BINS - NOD_BINS // 2
+        self.anchor += NOD_PULL * d / NOD_BINS * P
+
+    def phase(self, now: float):
+        return _nod_phase(now, self.anchor, self.period)
+
+
 def _analyze(sil: np.ndarray, E: np.ndarray, amp: np.ndarray) -> dict:
     """Признаки по окну кадров (WIN_S). sil (N,) bool, E (N,24) дБ, amp (N,). Возвращает dict."""
     N = sil.size
@@ -288,8 +447,7 @@ def _analyze(sil: np.ndarray, E: np.ndarray, amp: np.ndarray) -> dict:
     res["LH"] = float(((lo >= pk - 30.0) & (hi >= pk - 30.0)).mean())
 
     # онсеты: положительный спектральный поток минус скользящее среднее
-    flux = np.zeros(N)
-    flux[1:] = np.maximum(np.diff(E, axis=0), 0.0).sum(axis=1)
+    flux = _rise(E).sum(axis=1)
     k = max(1, int(round(ONSET_MA_S * FPS)))
     ma = np.convolve(flux, np.ones(k) / k, mode="same")
     on = np.maximum(flux - ma, 0.0)
@@ -654,6 +812,12 @@ class MusicSensor:
         self._onsets = deque()
         self._onset_seen = -1e9
         self._startle = StartleDetector()
+        # рэп: плотный бас и часы кивка
+        self._rap_hyst = _RapHyst()
+        self._rap = False
+        self._bass = 0.0
+        self._nod = _NodClock()      # трогает только поток анализа
+        self._grid = (0.0, None)     # (удар, период) кивка для state()
 
     # --- управление ---
     def start(self):
@@ -669,6 +833,7 @@ class MusicSensor:
     def state(self) -> dict:
         with self._lock:
             b = self._best
+            anchor, period = self._grid
             return {
                 "music": self._out,
                 "app": b["app"] if b else None,
@@ -681,6 +846,10 @@ class MusicSensor:
                 "features": dict(self._feat),
                 "startle_seq": self._startle.seq,
                 "startle_db": self._startle.db,
+                "rap": self._out and self._rap,
+                "bass": self._bass,
+                "nod_phase": _nod_phase(time.monotonic(), anchor, period) if self._out else None,
+                "nod_period": period,
             }
 
     def _warn_once(self, where: str, e: Exception):
@@ -866,9 +1035,15 @@ class MusicSensor:
         music = self._hyst.feed(feat)
         raw = self._hyst.raw
         bpm, r_used = self._tempo_hist.feed(est, r, music)
+        bass = _bass_share(sil, E)
+        recent_silent = bool(sil[-int(FPS):].all())
+        with self._lock:
+            title = self._best["title"] if self._best else ""
+        rap = self._rap_hyst.feed(bass, title)
+        if not recent_silent and (not rap or bass >= RAP_OFF):    # проигрыш без баса: темп прежний
+            self._nod.feed(allf[-1][0], E_t, title)
 
         _, full = _foreground()
-        recent_silent = bool(sil[-int(FPS):].all())
         if full:
             reason = "fullscreen"
         elif recent_silent:
@@ -895,6 +1070,11 @@ class MusicSensor:
             self._level = level
             self._bpm = bpm
             self._conf = min(1.0, max(0.0, r_used / BEAT_CONF_FULL_R))
+            self._bass = round(bass, 2)
+            if rap != self._rap:
+                log.info("rap %s (bass %.2f, bpm %s)", "on" if rap else "off", bass, _fmt(bpm, 0))
+            self._rap = rap
+            self._grid = (self._nod.anchor, self._nod.period)
             for t in new_on:
                 self._onsets.append(t)
             if new_on:
@@ -939,6 +1119,7 @@ def _watch_line(sensor: MusicSensor) -> str:
     f = s["features"]
     return (f"music={int(s['music'])} reason={s['kind_reason']} C={f['C']:.2f} F={f['F']:.2f} "
             f"LH={f['LH']:.2f} B={f['B']:.2f} S={f['S']:.2f} bpm={_fmt(s['bpm'], 0)} "
+            f"bass={s['bass']:.2f} rap={int(s['rap'])} nod={_fmt(s['nod_phase'], 2)} "
             f"app={s['app'] or '-'} title={s['title'] or '-'}")
 
 

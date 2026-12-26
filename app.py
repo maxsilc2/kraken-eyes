@@ -580,6 +580,8 @@ class App:
             if now - fps_at >= 30.0:
                 music = inputs.get("music") or {}
                 music_app = (music.get("app") or "-") if music.get("music") else "-"
+                if music.get("music") and "bass" in music:
+                    music_app += " bass %.2f%s" % (music["bass"], " rap" if music.get("rap") else "")
                 logging.info(
                     "fps %.1f | mood %s | cpu %.0f%% %s C | gpu %s %s C | liquid %s C | heat %.2f"
                     " | music %s",

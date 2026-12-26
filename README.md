@@ -17,9 +17,9 @@ Two animated eyes on the 320x320 LCD of an NZXT Kraken Z pump. They blink, look 
 - **Looks around** when idle, and **follows the cursor** while it moves. The pupils move first and the head follows; a short glance is done with the eyes alone.
 - **Sleeps** after a period without keyboard or mouse input (by default this follows the Windows display timeout). The eyes close into arcs, the screen dims, and it wakes on input.
 - **Gets drowsy** shortly before sleep, and occasionally gets tired or yawns.
-- **Works under load.** From about 30 % CPU the eyes read along lines; the higher the load, the tighter the squint, the faster the reading and the breathing. After a couple of minutes it settles, and it sighs with relief when the load is gone (GPU load is ignored).
+- **Works under load.** From about 30 % CPU the eyes read along lines; the higher the load, the tighter the squint, the faster the reading and the breathing. After a couple of minutes it settles, and it sighs with relief when the load is gone (GPU load is ignored). While music plays, the breathing follows the beat.
 - **Turns red** when the liquid temperature rises (the eye colour shifts from cyan to red), and pants and droops when it overheats.
-- **Dances to music**: it detects music from the sound coming out of the speakers (loopback capture, no microphone) and bobs to the beat.
+- **Dances to music**: it detects music from the sound coming out of the speakers (loopback capture, no microphone) and bobs to the beat. Rap, recognised by its dense bass, gets a head nod on the beat with half-closed lids.
 - **Reacts** to sudden loud sounds, sudden load spikes, and reminds you to take a break after a long session.
 
 ## Install
