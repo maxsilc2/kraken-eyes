@@ -653,6 +653,26 @@ def startle_wav(path: str) -> list:
     return events
 
 
+SHELL_WINDOW_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd")   # рабочий стол и оболочка
+
+
+def _is_fullscreen(u, hwnd) -> bool:
+    """Окно на весь монитор (допуск 2 px). Правило то же, что в app.read_fullscreen: рабочий стол,
+    оболочка и развёрнутые окна (накрывают монитор, когда панель задач скрывается) - не полный экран."""
+    cls = ctypes.create_unicode_buffer(256)
+    u.GetClassNameW(hwnd, cls, 256)
+    if cls.value in SHELL_WINDOW_CLASSES or u.IsZoomed(hwnd):
+        return False
+    rect = _RECT()
+    u.GetWindowRect(hwnd, ctypes.byref(rect))
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+    u.GetMonitorInfoW(u.MonitorFromWindow(hwnd, 2), ctypes.byref(mi))  # MONITOR_DEFAULTTONEAREST
+    m = mi.rcMonitor
+    return (abs(rect.left - m.left) <= 2 and abs(rect.top - m.top) <= 2
+            and abs(rect.right - m.right) <= 2 and abs(rect.bottom - m.bottom) <= 2)
+
+
 def _foreground():
     """(exe активного окна, окно ли на весь монитор)."""
     if sys.platform != "win32":
@@ -672,15 +692,7 @@ def _foreground():
         if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
             exe = os.path.basename(buf.value).lower()
         k.CloseHandle(h)
-    rect = _RECT()
-    u.GetWindowRect(hwnd, ctypes.byref(rect))
-    mi = _MONITORINFO()
-    mi.cbSize = ctypes.sizeof(_MONITORINFO)
-    u.GetMonitorInfoW(u.MonitorFromWindow(hwnd, 2), ctypes.byref(mi))  # MONITOR_DEFAULTTONEAREST
-    m = mi.rcMonitor
-    full = (abs(rect.left - m.left) <= 2 and abs(rect.top - m.top) <= 2
-            and abs(rect.right - m.right) <= 2 and abs(rect.bottom - m.bottom) <= 2)
-    return exe, full
+    return exe, _is_fullscreen(u, hwnd)
 
 
 if sys.platform == "win32":
