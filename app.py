@@ -139,7 +139,8 @@ def _user32_private():
 
 def read_fullscreen():
     """True when the foreground window covers its whole monitor (2 px tolerance).
-    The desktop and the shell windows (SHELL_WINDOW_CLASSES) never count. False on any error."""
+    The desktop and the shell windows (SHELL_WINDOW_CLASSES) never count. A maximized window never counts.
+    False on any error."""
     try:
         user32 = _user32_private()   # own copy: argtypes here must not leak into media.py
         user32.GetForegroundWindow.restype = ctypes.c_void_p
@@ -148,12 +149,15 @@ def read_fullscreen():
         user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
         user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
         user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.IsZoomed.argtypes = [ctypes.c_void_p]
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return False
         cls = ctypes.create_unicode_buffer(256)
         user32.GetClassNameW(hwnd, cls, 256)
         if cls.value in SHELL_WINDOW_CLASSES:
+            return False
+        if user32.IsZoomed(hwnd):      # maximized is not fullscreen (auto-hide taskbar)
             return False
         rect = _RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
